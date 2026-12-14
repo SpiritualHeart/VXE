@@ -1,0 +1,12 @@
+[package]
+name = "vxe-win"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+vxe-core.workspace = true
+windows.workspace = true
+windows-future.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+winreg.workspace = true

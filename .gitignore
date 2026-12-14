@@ -1,22 +1,10 @@
-node_modules/
-dist/
-dist-ssr/
-release/
-src-tauri/target/
-src-tauri/gen/schemas/
+# Cargo 编译产物（每次编译生成，体积巨大，不入库）
+/target/
 
-*.local
+# 调试沙箱与临时文件
+/_sandbox/
 *.log
-*.bak-*
-config.json
-WebView2Data/
-card-images/
-background.dat
+*.tmp
 
-待删/
-待删除/
-
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
+# release 为编译产物目录，整体忽略（exe 由源码随时重编译，不进历史）
+/release/

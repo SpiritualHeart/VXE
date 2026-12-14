@@ -1,0 +1,2145 @@
+// Release builds are a tray app: no console window (and no conhost.exe in the
+// process tree). Debug keeps the console for the capture/log scripts.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod fluid;
+mod services;
+mod shell;
+mod state;
+mod views;
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui::{AsyncApp, Entity, GraphicalEnvironment, QuitMode, WindowingRequest};
+use services::alerts::{AlertMode, AlertTick};
+use services::window_motion::{
+    HoverAction, PopupBlur, TooltipDwell, start_ticker as start_motion_ticker,
+};
+use shell::Shell;
+use state::{AppState, MainPage};
+use vxe_core::battery::BatteryState;
+use vxe_core::events::ThemeId;
+use vxe_core::surface::{SurfaceId, window_spec};
+use vxe_core::tray_icon::{IconStyle, render_neutral};
+use vxe_win::single_instance::{Acquire, SingleInstance, acquire};
+use vxe_win::tray::{TrayOptions, start as start_tray};
+
+type SharedShell = Rc<RefCell<Option<Shell>>>;
+
+struct Args {
+    surface: SurfaceId,
+    rows: usize,
+    all: bool,
+    explicit: bool,
+    smoke_ms: u64,
+    hide_after_ms: Option<u64>,
+    reopen_after_ms: Option<u64>,
+    cold_reopen_after_ms: Option<u64>,
+    cycle_open: Option<u32>,
+    page: Option<MainPage>,
+    hotkey: Option<String>,
+    theme_toggle_after: Option<u64>,
+    refresh_after: Option<u64>,
+    veil_freeze: Option<f32>,
+    page_freeze: Option<f32>,
+    page_switch: Option<(MainPage, u64)>,
+    sidebar_freeze: Option<f32>,
+    motion_freeze: Option<f32>,
+    hide_anim_after: Option<u64>,
+    tray_hover_after: Option<u64>,
+}
+
+fn parse_args() -> Args {
+    let mut args = Args {
+        surface: SurfaceId::Main,
+        rows: 3,
+        all: false,
+        explicit: false,
+        smoke_ms: 0,
+        hide_after_ms: None,
+        reopen_after_ms: None,
+        cold_reopen_after_ms: None,
+        cycle_open: None,
+        page: None,
+        hotkey: None,
+        theme_toggle_after: None,
+        refresh_after: None,
+        veil_freeze: None,
+        page_freeze: None,
+        page_switch: None,
+        sidebar_freeze: None,
+        motion_freeze: None,
+        hide_anim_after: None,
+        tray_hover_after: None,
+    };
+    let mut iter = std::env::args().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--tray" => {}
+            "--surface" => {
+                let label = iter.next().expect("--surface needs a label");
+                args.surface = SurfaceId::from_label(&label)
+                    .unwrap_or_else(|| panic!("unknown surface: {label}"));
+                args.rows = match args.surface {
+                    SurfaceId::Tooltip => 6,
+                    SurfaceId::Popup => 3,
+                    _ => 1,
+                };
+                args.explicit = true;
+            }
+            "--rows" => {
+                args.rows = iter
+                    .next()
+                    .expect("--rows needs a number")
+                    .parse()
+                    .expect("--rows must be a number");
+            }
+            "--all" => {
+                args.all = true;
+                args.explicit = true;
+            }
+            "--smoke-ms" => {
+                args.smoke_ms = iter
+                    .next()
+                    .expect("--smoke-ms needs milliseconds")
+                    .parse()
+                    .expect("--smoke-ms must be a number");
+            }
+            "--hide-after" if cfg!(debug_assertions) => {
+                args.hide_after_ms = Some(
+                    iter.next()
+                        .expect("--hide-after needs milliseconds")
+                        .parse()
+                        .expect("--hide-after must be a number"),
+                );
+            }
+            "--reopen-after" if cfg!(debug_assertions) => {
+                args.reopen_after_ms = Some(
+                    iter.next()
+                        .expect("--reopen-after needs milliseconds")
+                        .parse()
+                        .expect("--reopen-after must be a number"),
+                );
+            }
+            "--cold-reopen-after" if cfg!(debug_assertions) => {
+                args.cold_reopen_after_ms = Some(
+                    iter.next()
+                        .expect("--cold-reopen-after needs milliseconds")
+                        .parse()
+                        .expect("--cold-reopen-after must be a number"),
+                );
+            }
+            "--cycle-open" if cfg!(debug_assertions) => {
+                args.cycle_open = Some(
+                    iter.next()
+                        .expect("--cycle-open needs a count")
+                        .parse()
+                        .expect("--cycle-open must be a number"),
+                );
+            }
+            "--page" => {
+                args.page = Some(match iter.next().expect("--page needs a value").as_str() {
+                    "summary" => MainPage::Summary,
+                    "devices" => MainPage::Devices,
+                    "settings" => MainPage::Settings,
+                    other => panic!("unknown page: {other}"),
+                });
+            }
+            "--hotkey" => {
+                args.hotkey = Some(iter.next().expect("--hotkey needs a combo"));
+            }
+            "--theme-toggle-after" if cfg!(debug_assertions) => {
+                args.theme_toggle_after = Some(
+                    iter.next()
+                        .expect("--theme-toggle-after needs milliseconds")
+                        .parse()
+                        .expect("--theme-toggle-after must be a number"),
+                );
+            }
+            "--refresh-after" if cfg!(debug_assertions) => {
+                args.refresh_after = Some(
+                    iter.next()
+                        .expect("--refresh-after needs milliseconds")
+                        .parse()
+                        .expect("--refresh-after must be a number"),
+                );
+            }
+            "--veil-freeze" if cfg!(debug_assertions) => {
+                args.veil_freeze = Some(
+                    iter.next()
+                        .expect("--veil-freeze needs a 0..1 sweep value")
+                        .parse::<f32>()
+                        .expect("--veil-freeze must be a number")
+                        .clamp(0.0, 1.0),
+                );
+            }
+            "--page-freeze" if cfg!(debug_assertions) => {
+                args.page_freeze = Some(
+                    iter.next()
+                        .expect("--page-freeze needs milliseconds")
+                        .parse::<f32>()
+                        .expect("--page-freeze must be a number")
+                        .clamp(0.0, 340.0),
+                );
+            }
+            "--sidebar-freeze" if cfg!(debug_assertions) => {
+                args.sidebar_freeze = Some(
+                    iter.next()
+                        .expect("--sidebar-freeze needs a 0..1 progress")
+                        .parse::<f32>()
+                        .expect("--sidebar-freeze must be a number")
+                        .clamp(0.0, 1.0),
+                );
+            }
+            "--tray-hover-after" if cfg!(debug_assertions) => {
+                args.tray_hover_after = Some(
+                    iter.next()
+                        .expect("--tray-hover-after needs milliseconds")
+                        .parse()
+                        .expect("--tray-hover-after must be a number"),
+                );
+            }
+            "--hide-anim-after" if cfg!(debug_assertions) => {
+                args.hide_anim_after = Some(
+                    iter.next()
+                        .expect("--hide-anim-after needs milliseconds")
+                        .parse()
+                        .expect("--hide-anim-after must be a number"),
+                );
+            }
+            "--motion-freeze" if cfg!(debug_assertions) => {
+                args.motion_freeze = Some(
+                    iter.next()
+                        .expect("--motion-freeze needs a 0..1 progress")
+                        .parse::<f32>()
+                        .expect("--motion-freeze must be a number")
+                        .clamp(0.0, 1.0),
+                );
+            }
+            "--page-switch" if cfg!(debug_assertions) => {
+                let page = match iter.next().expect("--page-switch needs a page").as_str() {
+                    "summary" => MainPage::Summary,
+                    "devices" => MainPage::Devices,
+                    "settings" => MainPage::Settings,
+                    other => panic!("unknown page: {other}"),
+                };
+                let delay = iter
+                    .next()
+                    .expect("--page-switch needs milliseconds")
+                    .parse()
+                    .expect("--page-switch must be a number");
+                args.page_switch = Some((page, delay));
+            }
+            "--help" | "-h" => {
+                println!(
+                    "VXE GPUI shell\n\
+                     --surface main|popup|tooltip|add|inspector|alert|menu|bg\n\
+                     --rows N\n\
+                     --all (open the 7 physical surfaces)\n\
+                     --hide-after N (debug: hide all, then reaper destroys after 5 s)\n\
+                     --reopen-after N (debug: hide at N, show main 500 ms later)\n\
+                     --cold-reopen-after N (debug: hide at N, cold-show main after the 5 s reap)\n\
+                     --cycle-open N (debug: open/close main N times, then quit)\n\
+                     --page summary|devices|settings (initial main page)\n\
+                     --hotkey ctrl+alt+d\n\
+                     --theme-toggle-after N (debug: request a theme reveal N ms after start)\n\
+                     --refresh-after N (debug: start a manual refresh N ms after start)\n\
+                     --veil-freeze T (debug: pin the refresh veil at sweep progress T)\n\
+                     --page-freeze N (debug: pin the page transition at N ms; <140 = exit)\n\
+                     --sidebar-freeze P (debug: pin the sidebar collapse width at P)\n\
+                     --motion-freeze T (debug: pin the window enter/leave at T)\n\
+                     --hide-anim-after N (debug: animate a main-window leave after N ms)\n\
+                     --page-switch page N (debug: switch page N ms after start)\n\
+                     --smoke-ms N  (0 = stay until Ctrl+C; >0 closes/detaches/quits)"
+                );
+                std::process::exit(0);
+            }
+            other => panic!("unknown argument: {other}"),
+        }
+    }
+    args
+}
+
+/// Debug builds keep the console subsystem for capture logs. When the process
+/// owns its console (double-click launch), hide that window so the huge black
+/// console cannot sit on top of the UI; shared terminals and
+/// VXE_KEEP_CONSOLE=1 stay visible.
+#[cfg(all(debug_assertions, windows))]
+fn hide_own_console() {
+    if std::env::var_os("VXE_KEEP_CONSOLE").is_some() {
+        return;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleWindow() -> isize;
+        fn GetConsoleProcessList(process_list: *mut u32, count: u32) -> u32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShowWindow(hwnd: isize, command: i32) -> i32;
+    }
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if hwnd == 0 {
+            return;
+        }
+        let mut pids = [0u32; 16];
+        let count = GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32);
+        if count == 1 {
+            ShowWindow(hwnd, 0); // SW_HIDE
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn set_cursor_pos(x: i32, y: i32) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetCursorPos(x: i32, y: i32) -> i32;
+    }
+    unsafe {
+        SetCursorPos(x, y);
+    }
+}
+
+#[cfg(not(windows))]
+unsafe fn set_cursor_pos(_x: i32, _y: i32) {}
+
+#[cfg(not(all(debug_assertions, windows)))]
+fn hide_own_console() {}
+
+fn startup_needs_windowing(explicit: bool, all: bool, cycle_open: Option<u32>) -> bool {
+    explicit || all || cycle_open.is_some_and(|cycles| cycles > 0)
+}
+
+fn main() {
+    hide_own_console();
+    let args = parse_args();
+    let start_windowed = startup_needs_windowing(args.explicit, args.all, args.cycle_open);
+
+    let instance_name =
+        std::env::var("VXE_GPUI_INSTANCE").unwrap_or_else(|_| "VXE.SingleInstance".to_owned());
+    let instance: Rc<RefCell<Option<SingleInstance>>> =
+        Rc::new(RefCell::new(match acquire(&instance_name) {
+            Ok(Acquire::First(guard)) => Some(guard),
+            Ok(Acquire::Second { forwarded }) => {
+                println!("[main] second instance forwarded={forwarded}; exiting");
+                return;
+            }
+            Err(error) => {
+                eprintln!("[main] single-instance unavailable: {error}");
+                None
+            }
+        }));
+
+    let (tray_handle, tray_rx) = match start_tray(TrayOptions {
+        tooltip: String::new(),
+        icon_rgba: render_neutral(IconStyle::Bolt),
+        blink_seconds: 0,
+    }) {
+        Ok((handle, rx)) => (Some(handle), Some(rx)),
+        Err(error) => {
+            eprintln!("[main] tray unavailable: {error}");
+            (None, None)
+        }
+    };
+
+    let shell: SharedShell = Rc::new(RefCell::new(None));
+    let shell_for_run = shell.clone();
+    let instance_for_run = instance.clone();
+
+    let startup_windowing = if start_windowed {
+        WindowingRequest::Windowed(GraphicalEnvironment::detect())
+    } else {
+        WindowingRequest::Headless
+    };
+    gpui_platform::application()
+        .with_windowing(startup_windowing)
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            // gpui-base 组件（输入框、按钮按下时的文本选择抑制）依赖 GlobalState；
+            // 之前只在背景编辑器里初始化过，添加窗等表面点击会 panic。
+            gpui_base::init(cx);
+            let state = AppState::load(cx);
+            use vxe_ui::primitives::PressTheme;
+            cx.set_global(PressTheme(state.read(cx).theme == ThemeId::Dark));
+            cx.observe(&state, |state, cx| {
+                let dark = state.read(cx).theme == ThemeId::Dark;
+                if cx.global::<PressTheme>().0 != dark {
+                    cx.set_global(PressTheme(dark));
+                }
+            })
+            .detach();
+            let state_for_loop = state.clone();
+            let motion_state = state.clone();
+            if let Some(freeze) = args.veil_freeze {
+                state.update(cx, |app, cx| {
+                    app.veil_freeze = Some(freeze);
+                    cx.notify();
+                });
+            }
+            if let Some(freeze) = args.page_freeze {
+                state.update(cx, |app, cx| {
+                    app.page_freeze = Some(freeze);
+                    cx.notify();
+                });
+            }
+            if let Some(freeze) = args.sidebar_freeze {
+                state.update(cx, |app, cx| {
+                    app.sidebar_freeze = Some(freeze);
+                    cx.notify();
+                });
+            }
+            if let Some(delay) = args.hide_anim_after {
+                let state = state.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(delay))
+                        .await;
+                    cx.update(|cx| {
+                        state.update(cx, |app, cx| {
+                            app.send_action(state::AppAction::Hide(SurfaceId::Main));
+                            cx.notify();
+                        });
+                    });
+                    println!("[main] hide-anim-after fired");
+                })
+                .detach();
+            }
+            if let Some(delay) = args.tray_hover_after {
+                let shell = shell_for_run.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(delay))
+                        .await;
+                    let rect =
+                        cx.update(|_| shell.borrow().as_ref().and_then(|shell| shell.tray_rect()));
+                    if let Some(rect) = rect {
+                        let x = (rect.0 + rect.2) / 2;
+                        let y = (rect.1 + rect.3) / 2;
+                        cx.update(|_| unsafe { set_cursor_pos(x, y) });
+                        println!("[qa] tray hover cursor -> {x},{y}");
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1800))
+                            .await;
+                        cx.update(|_| unsafe { set_cursor_pos(200, 200) });
+                        println!("[qa] tray hover cursor moved away");
+                    } else {
+                        println!("[qa] tray rect unavailable");
+                    }
+                })
+                .detach();
+            }
+            if let Some(freeze) = args.motion_freeze {
+                state.update(cx, |app, cx| {
+                    app.motion_freeze = Some(freeze);
+                    cx.notify();
+                });
+            }
+            if let Some(page) = args.page {
+                state.update(cx, |app, cx| {
+                    app.set_page(page);
+                    cx.notify();
+                });
+            }
+            let startup_hotkey = args.hotkey.clone().or_else(|| {
+                let store = &state.read(cx).store;
+                (store
+                    .get("hotkey_enabled")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true))
+                .then(|| {
+                    store
+                        .get("hotkey")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("ctrl+alt+d")
+                        .to_owned()
+                })
+            });
+            let mut app_shell = Shell::new(tray_handle, state.clone(), start_windowed);
+            if let Some(name) = startup_hotkey
+                && !app_shell.rebind_hotkey(&name)
+            {
+                state.update(cx, |app, cx| {
+                    app.hotkey_rebind_error = Some("该快捷键被占用或无效".to_owned());
+                    cx.notify();
+                });
+            }
+            *shell_for_run.borrow_mut() = Some(app_shell);
+            cx.set_global(fluid::PanelHost(Rc::downgrade(&shell_for_run)));
+            // One real device read right after the tray / state exist; the
+            // 50 ms loop below polls it and repaints tray + views. QA captures
+            // may inject the original baseline's fixture statuses instead (debug).
+            let fixture_statuses = qa_fixture_statuses();
+            state_for_loop.update(cx, |app, cx| {
+                match fixture_statuses {
+                    Some(statuses) => {
+                        println!("[main] QA fixture statuses injected ({})", statuses.len());
+                        app.apply_refresh(statuses);
+                    }
+                    None => {
+                        app.begin_refresh();
+                    }
+                }
+                cx.notify();
+            });
+            if let Some(payload) = qa_fixture_alert() {
+                println!("[main] QA fixture alert injected ({})", payload.device);
+                state_for_loop.update(cx, |app, cx| {
+                    app.current_alert = Some(payload);
+                    cx.notify();
+                });
+            }
+
+            let mut guard = shell_for_run.borrow_mut();
+            let Some(shell) = guard.as_mut() else {
+                return;
+            };
+            if args.all {
+                let plan = [
+                    (SurfaceId::Main, 1usize),
+                    (SurfaceId::Popup, 3),
+                    (SurfaceId::Add, 1),
+                    (SurfaceId::Inspector, 1),
+                    (SurfaceId::Alert, 1),
+                    (SurfaceId::Menu, 1),
+                    (SurfaceId::Bg, 1),
+                ];
+                for (index, (id, rows)) in plan.into_iter().enumerate() {
+                    let offset = Some((40.0 + index as f32 * 26.0, 40.0 + index as f32 * 22.0));
+                    shell.open(cx, id, rows, offset);
+                }
+            } else if args.explicit {
+                shell.open(cx, args.surface, args.rows, None);
+            }
+            drop(guard);
+            start_motion_ticker(cx, &motion_state);
+
+            if let Some(cycles) = args.cycle_open {
+                let shell = shell_for_run.clone();
+                cx.spawn(async move |cx| {
+                    for index in 0..cycles {
+                        cx.update(|cx| {
+                            if let Some(shell) = shell.borrow_mut().as_mut() {
+                                shell.open(cx, SurfaceId::Main, 1, None);
+                            }
+                        });
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                        cx.update(|cx| {
+                            if let Some(shell) = shell.borrow_mut().as_mut() {
+                                shell.close_all(cx);
+                            }
+                        });
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                        if index % 20 == 19 {
+                            println!("[main] cycle {}/{}", index + 1, cycles);
+                        }
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(350))
+                        .await;
+                    if gpu_attached(&shell) {
+                        let detach = cx
+                            .update(|cx| cx.request_windowing(WindowingRequest::Headless))
+                            .await;
+                        match detach {
+                            Ok(()) => {
+                                cx.update(|cx| {
+                                    if let Some(shell) = shell.borrow_mut().as_mut() {
+                                        shell.on_detached(cx);
+                                    }
+                                });
+                                println!("[main] cycle-open detached to headless");
+                            }
+                            Err(error) => println!("[main] cycle-open detach failed: {error:#}"),
+                        }
+                    }
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
+
+            if let Some((page, delay)) = args.page_switch {
+                let state = state_for_loop.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(delay))
+                        .await;
+                    cx.update(|cx| {
+                        state.update(cx, |app, cx| {
+                            app.set_page(page);
+                            cx.notify();
+                        });
+                    });
+                    println!("[main] page-switch fired {page:?}");
+                })
+                .detach();
+            }
+
+            if let Some(delay) = args.refresh_after {
+                let state = state_for_loop.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(delay))
+                        .await;
+                    cx.update(|cx| {
+                        state.update(cx, |app, cx| {
+                            app.begin_refresh();
+                            cx.notify();
+                        });
+                    });
+                    println!("[main] refresh-after fired");
+                })
+                .detach();
+            }
+
+            if let Some(hide_after) = args.hide_after_ms {
+                let shell = shell_for_run.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(hide_after))
+                        .await;
+                    cx.update(|_| {
+                        if let Some(shell) = shell.borrow_mut().as_mut() {
+                            shell.hide_all();
+                        }
+                    });
+                    println!("[main] hide-after fired");
+                })
+                .detach();
+            }
+
+            if let Some(reopen_after) = args.reopen_after_ms {
+                let shell = shell_for_run.clone();
+                let motion_state_reopen = motion_state.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(reopen_after))
+                        .await;
+                    cx.update(|_| {
+                        if let Some(shell) = shell.borrow_mut().as_mut() {
+                            shell.hide_all();
+                        }
+                    });
+                    println!("[main] reopen: hidden");
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    show_surface(cx, &shell, &motion_state_reopen, SurfaceId::Main, 1).await;
+                    println!("[main] reopen: shown");
+                })
+                .detach();
+            }
+
+            if let Some(cold_after) = args.cold_reopen_after_ms {
+                let shell = shell_for_run.clone();
+                let motion_state_cold = motion_state.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(cold_after))
+                        .await;
+                    cx.update(|_| {
+                        if let Some(shell) = shell.borrow_mut().as_mut() {
+                            shell.hide_all();
+                        }
+                    });
+                    println!("[main] cold-reopen: hidden");
+                    // Reaper destroys hidden windows after 5 s and the loop then
+                    // releases the GPU; leave margin for the detach round-trip.
+                    cx.background_executor()
+                        .timer(Duration::from_millis(11_000))
+                        .await;
+                    show_surface(cx, &shell, &motion_state_cold, SurfaceId::Main, 1).await;
+                    println!("[main] cold-reopen: shown");
+                })
+                .detach();
+            }
+
+            if let Some(delay) = args.theme_toggle_after {
+                let shell = shell_for_run.clone();
+                let state = state_for_loop.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(delay))
+                        .await;
+                    let origin = cx.update(|cx| {
+                        let hwnd = shell
+                            .borrow()
+                            .as_ref()
+                            .and_then(Shell::main_surface)
+                            .map(|(hwnd, _)| hwnd)?;
+                        let ui_scale = state.read(cx).store.ui_scale() as f32;
+                        services::theme_reveal::debug_header_origin(hwnd, ui_scale)
+                    });
+                    match origin {
+                        Some(origin) => {
+                            println!(
+                                "[main] theme-toggle-after origin=({:.1},{:.1})",
+                                origin.0, origin.1
+                            );
+                            state::send_global_action(state::AppAction::ThemeReveal { origin });
+                        }
+                        None => println!("[main] theme-toggle-after: no main window"),
+                    }
+                })
+                .detach();
+            }
+
+            if args.smoke_ms > 0 {
+                let shell = shell_for_run.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(args.smoke_ms))
+                        .await;
+                    cx.update(|cx| {
+                        if let Some(shell) = shell.borrow_mut().as_mut() {
+                            shell.close_all(cx);
+                        }
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(350))
+                        .await;
+                    if gpu_attached(&shell) {
+                        let detach = cx
+                            .update(|cx| cx.request_windowing(WindowingRequest::Headless))
+                            .await;
+                        match detach {
+                            Ok(()) => {
+                                cx.update(|cx| {
+                                    if let Some(shell) = shell.borrow_mut().as_mut() {
+                                        shell.on_detached(cx);
+                                    }
+                                });
+                                println!("[main] detached to headless");
+                            }
+                            Err(error) => println!("[main] detach failed: {error:#}"),
+                        }
+                    } else {
+                        println!("[main] already headless");
+                    }
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
+
+            let shell = shell_for_run.clone();
+            let refresh_state = state_for_loop.clone();
+            let instance = instance_for_run.clone();
+            cx.spawn(async move |cx| {
+                // Repairs the Run entry if the exe moved since autostart was enabled.
+                if !cfg!(debug_assertions) {
+                    let enabled = cx.update(|cx| {
+                        refresh_state
+                            .read(cx)
+                            .store
+                            .get("autostart")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false)
+                    });
+                    if enabled
+                        && let Err(error) = std::env::current_exe()
+                            .and_then(|exe| vxe_win::autostart::sync(true, &exe))
+                    {
+                        cx.update(|cx| {
+                            refresh_state.update(cx, |app, cx| {
+                                app.autostart_error = Some(format!("开机启动注册失败：{error}"));
+                                cx.notify();
+                            })
+                        });
+                    }
+                }
+                let mut last_left = Instant::now() - Duration::from_secs(1);
+                let mut popup_blur = PopupBlur::default();
+                let mut tooltip_dwell = TooltipDwell::default();
+                let mut tray_hovered = false;
+                let mut hover_poll = Instant::now();
+                let prewarming = Rc::new(Cell::new(false));
+                let mut last_theme_check = Instant::now() - Duration::from_secs(5);
+                let mut last_periodic = Instant::now();
+                let mut scheduled_interval =
+                    cx.update(|cx| refresh_state.read(cx).store.refresh_seconds());
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+
+                    let action =
+                        cx.update(|cx| refresh_state.update(cx, |app, _| app.poll_action()));
+                    if let Some(action) = action {
+                        match action {
+                            state::AppAction::ThemeReveal { origin } => {
+                                let target_dark =
+                                    cx.update(|cx| refresh_state.read(cx).theme != ThemeId::Dark);
+                                let direction =
+                                    services::theme_reveal::Direction::for_target(target_dark);
+                                let target = if target_dark {
+                                    ThemeId::Dark
+                                } else {
+                                    ThemeId::Light
+                                };
+                                let shell = shell.clone();
+                                let state = refresh_state.clone();
+                                cx.spawn(async move |cx| {
+                                    let t0 = std::time::Instant::now();
+                                    // Capture + spawn the overlay (fast, synchronous) and
+                                    // kick off the target-theme texture pre-bake.
+                                    let prepared = cx.update(|app| {
+                                        let Some((hwnd, true)) =
+                                            shell.borrow().as_ref().and_then(Shell::main_surface)
+                                        else {
+                                            return None;
+                                        };
+                                        let prepared = services::theme_reveal::prepare(
+                                            hwnd, origin, direction,
+                                        );
+                                        if prepared.is_some()
+                                            && let Some(view) = shell
+                                                .borrow()
+                                                .as_ref()
+                                                .and_then(|s| s.main_view(app))
+                                        {
+                                            view.update(app, |view, cx| {
+                                                view.prebake_theme(target, cx);
+                                            });
+                                        }
+                                        prepared
+                                    });
+                                    let Some(services::theme_reveal::PreparedReveal {
+                                        ready_rx,
+                                        go_tx,
+                                    }) = prepared
+                                    else {
+                                        cx.update(|cx| {
+                                            state.update(cx, |app, cx| {
+                                                app.toggle_theme_deferred(cx);
+                                                cx.notify();
+                                            });
+                                        });
+                                        println!("[main] theme reveal unavailable; instant toggle");
+                                        return;
+                                    };
+                                    // Await readiness off the foreground thread so the
+                                    // message pump keeps running (a blocking wait here
+                                    // used to surface the Windows busy cursor).
+                                    let ready = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            ready_rx
+                                                .recv_timeout(
+                                                    services::theme_reveal::READY_TIMEOUT,
+                                                )
+                                                .unwrap_or(false)
+                                        })
+                                        .await;
+                                    let ready_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    // Wait for the background pre-bake so the first
+                                    // frame under the overlay is cheap to paint.
+                                    let mut baked = false;
+                                    for _ in 0..160 {
+                                        cx.background_executor()
+                                            .timer(Duration::from_millis(25))
+                                            .await;
+                                        baked = cx.update(|app| {
+                                            shell
+                                                .borrow()
+                                                .as_ref()
+                                                .and_then(|s| s.main_view(app))
+                                                .is_some_and(|v| {
+                                                    v.read(app).prebaked_ready(target)
+                                                })
+                                        });
+                                        if baked {
+                                            break;
+                                        }
+                                    }
+                                    if ready && baked {
+                                        let baked_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                        cx.update(|app| {
+                                            services::theme_reveal::complete(go_tx, || {
+                                                state.update(app, |app, cx| {
+                                                    app.toggle_theme_deferred(cx);
+                                                    cx.notify();
+                                                });
+                                            });
+                                        });
+                                        println!(
+                                            "[main] theme reveal started direction={direction:?} ready_ms={ready_ms:.1} baked_ms={baked_ms:.1} switch_ms={:.1}",
+                                            t0.elapsed().as_secs_f64() * 1000.0
+                                        );
+                                        // Gate the region animation on the main view
+                                        // having painted the new theme under the overlay.
+                                        for _ in 0..160 {
+                                            cx.background_executor()
+                                                .timer(Duration::from_millis(25))
+                                                .await;
+                                            let painted = cx.update(|app| {
+                                                shell.borrow().as_ref().and_then(|s| {
+                                                    s.main_baked_theme(app)
+                                                }) == Some(target)
+                                            });
+                                            if painted {
+                                                break;
+                                            }
+                                        }
+                                        services::theme_reveal::begin_animation();
+                                    } else {
+                                        services::theme_reveal::abort(go_tx);
+                                        cx.update(|cx| {
+                                            state.update(cx, |app, cx| {
+                                                app.toggle_theme_deferred(cx);
+                                                cx.notify();
+                                            });
+                                        });
+                                        println!("[main] theme reveal unavailable; instant toggle");
+                                    }
+                                })
+                                .detach();
+                            }
+                            state::AppAction::ImportCardImage(id, path) => {
+                                let app_state = refresh_state.clone();
+                                cx.spawn(async move |cx| {
+                                    let prepared = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            services::images::prepare_card_image_from_path(&path)
+                                        })
+                                        .await;
+                                    let result = prepared.and_then(|image| {
+                                        cx.update(|cx| {
+                                            app_state.update(cx, |app, cx| {
+                                                if !app.devices.iter().any(|device| {
+                                                    device
+                                                        .get("id")
+                                                        .and_then(serde_json::Value::as_str)
+                                                        == Some(id.as_str())
+                                                }) {
+                                                    return Err("设备已移除".to_owned());
+                                                }
+                                                services::images::write_card_image(&id, &image)?;
+                                                app.save_device_fields(
+                                                    &id,
+                                                    serde_json::Map::from_iter([(
+                                                        "card_img".to_owned(),
+                                                        serde_json::Value::from("custom"),
+                                                    )]),
+                                                )?;
+                                                cx.notify();
+                                                app.send_action(state::AppAction::OpenInspector(
+                                                    id.clone(),
+                                                ));
+                                                Ok(())
+                                            })
+                                        })
+                                    });
+                                    if let Err(error) = result {
+                                        eprintln!("[card] image import failed: {error}");
+                                    }
+                                })
+                                .detach();
+                            }
+                            state::AppAction::OpenMain(page) => {
+                                if let Some(page) = page {
+                                    cx.update(|cx| {
+                                        refresh_state.update(cx, |app, cx| {
+                                            if app.set_page(page) {
+                                                cx.notify();
+                                            }
+                                        });
+                                    });
+                                }
+                                show_surface(cx, &shell, &refresh_state, SurfaceId::Main, 1).await;
+                            }
+                            state::AppAction::OpenAdd => {
+                                show_surface(cx, &shell, &refresh_state, SurfaceId::Add, 1).await;
+                            }
+                            state::AppAction::OpenInspector(id) => {
+                                let exists = cx.update(|cx| {
+                                    refresh_state
+                                        .update(cx, |app, cx| app.select_inspector(&id, cx))
+                                });
+                                if exists {
+                                    show_surface(
+                                        cx,
+                                        &shell,
+                                        &refresh_state,
+                                        SurfaceId::Inspector,
+                                        1,
+                                    )
+                                    .await;
+                                }
+                            }
+                            state::AppAction::ResetSettings => {
+                                let reset = cx.update(|cx| {
+                                    let result = refresh_state.update(cx, |app, cx| {
+                                        app.reset_settings()?;
+                                        cx.notify();
+                                        Ok::<_, vxe_core::config::StoreError>(())
+                                    });
+                                    if result.is_ok()
+                                        && let Some(shell) = shell.borrow_mut().as_mut()
+                                    {
+                                        shell.release_hotkey();
+                                        shell.relayout_surface(cx, SurfaceId::Main);
+                                        let app = refresh_state.read(cx);
+                                        let rows = (
+                                            displayed_device_count(app, "display_popup")
+                                                .clamp(1, 3),
+                                            tooltip_rows(app),
+                                        );
+                                        shell.refresh_tray_card_sizes(cx, rows.0, rows.1);
+                                    }
+                                    result
+                                });
+                                match reset {
+                                    Ok(()) => {
+                                        last_periodic = Instant::now();
+                                        if !cfg!(debug_assertions)
+                                            && let Ok(exe) = std::env::current_exe()
+                                        {
+                                            let _ = vxe_win::autostart::sync(false, &exe);
+                                        }
+                                        let wallpaper = services::images::background_path();
+                                        if wallpaper.is_file() {
+                                            let stamp = std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .unwrap_or_default()
+                                                .as_nanos();
+                                            let backup = wallpaper.with_file_name(format!(
+                                                "background.reset-{stamp}.dat"
+                                            ));
+                                            if let Err(error) = std::fs::rename(&wallpaper, backup)
+                                            {
+                                                eprintln!("[settings] background reset: {error}");
+                                            } else {
+                                                cx.update(|cx| {
+                                                    refresh_state.update(cx, |app, cx| {
+                                                        app.background_revision =
+                                                            app.background_revision.wrapping_add(1);
+                                                        cx.notify();
+                                                    })
+                                                });
+                                            }
+                                        }
+                                        println!("[main] settings reset (devices kept)");
+                                    }
+                                    Err(error) => {
+                                        eprintln!("[main] settings reset failed: {error}")
+                                    }
+                                }
+                            }
+                            state::AppAction::TestAlert => {
+                                cx.update(|cx| {
+                                    refresh_state.update(cx, |app, cx| {
+                                        let sound = app
+                                            .store
+                                            .alert_sound()
+                                            .then(|| app.store.alert_sound_file());
+                                        services::alerts::enqueue_test(&mut app.alerts, sound);
+                                        cx.notify();
+                                    });
+                                });
+                                println!("[main] test alert queued");
+                            }
+                            state::AppAction::TestTrayBlink => {
+                                let (seconds, style) = cx.update(|cx| {
+                                    let app = refresh_state.read(cx);
+                                    (
+                                        app.store.tray_blink_seconds() as u32,
+                                        IconStyle::parse(app.store.tray_icon_style()),
+                                    )
+                                });
+                                let blinked = cx.update(|_| {
+                                    shell
+                                        .borrow()
+                                        .as_ref()
+                                        .is_some_and(|shell| shell.blink_tray(seconds, style))
+                                });
+                                println!("[main] test tray blink {seconds}s ok={blinked}");
+                            }
+                            state::AppAction::PreviewSound(file) => {
+                                let played = cx.update(|_| {
+                                    shell
+                                        .borrow()
+                                        .as_ref()
+                                        .is_some_and(|shell| shell.play_alert_sound(&file))
+                                });
+                                println!("[main] preview sound {file} played={played}");
+                            }
+                            state::AppAction::RebindHotkey(accelerator) => {
+                                let ok = cx.update(|_| {
+                                    shell
+                                        .borrow_mut()
+                                        .as_mut()
+                                        .is_some_and(|shell| shell.rebind_hotkey(&accelerator))
+                                });
+                                if ok {
+                                    cx.update(|cx| {
+                                        refresh_state.update(cx, |app, cx| {
+                                            let _ = app
+                                                .store
+                                                .set("hotkey", serde_json::json!(accelerator));
+                                            let _ = app
+                                                .store
+                                                .set("hotkey_enabled", serde_json::json!(true));
+                                            app.hotkey_rebind_error = None;
+                                            cx.notify();
+                                        });
+                                    });
+                                } else {
+                                    cx.update(|cx| {
+                                        refresh_state.update(cx, |app, cx| {
+                                            app.hotkey_rebind_error =
+                                                Some("该快捷键被占用或无效，沿用上一个".to_owned());
+                                            cx.notify();
+                                        });
+                                    });
+                                }
+                                println!("[main] hotkey rebind {accelerator} ok={ok}");
+                            }
+                            state::AppAction::DisableHotkey => {
+                                cx.update(|cx| {
+                                    if let Some(shell) = shell.borrow_mut().as_mut() {
+                                        shell.release_hotkey();
+                                    }
+                                    refresh_state.update(cx, |app, cx| {
+                                        let _ = app
+                                            .store
+                                            .set("hotkey_enabled", serde_json::json!(false));
+                                        app.hotkey_rebind_error = None;
+                                        cx.notify();
+                                    });
+                                });
+                            }
+                            state::AppAction::ClearAlertPos => {
+                                cx.update(|cx| {
+                                    let hide = refresh_state.update(cx, |app, cx| {
+                                        if let Err(error) =
+                                            app.store.set("alert_pos", serde_json::Value::Null)
+                                        {
+                                            eprintln!("[settings] alert position: {error}");
+                                            return false;
+                                        }
+                                        let positioning =
+                                            std::mem::take(&mut app.alert_position_mode);
+                                        let preview = app.scale_preview == Some(SurfaceId::Alert);
+                                        if positioning {
+                                            app.alert_showing = false;
+                                            app.alert_started = None;
+                                            app.current_alert = None;
+                                        }
+                                        if preview {
+                                            app.scale_preview = None;
+                                        }
+                                        cx.notify();
+                                        positioning || preview
+                                    });
+                                    if hide && let Some(shell) = shell.borrow_mut().as_mut() {
+                                        shell.hide_alert(cx);
+                                    }
+                                });
+                            }
+                            state::AppAction::AlertPositionStart => {
+                                cx.update(|cx| {
+                                    refresh_state.update(cx, |app, cx| {
+                                        if app.scale_preview == Some(SurfaceId::Alert) {
+                                            app.scale_preview = None;
+                                        }
+                                        if !app.alert_position_mode {
+                                            if app.current_alert.is_none() {
+                                                app.current_alert =
+                                                    Some(crate::services::alerts::preview_alert(
+                                                        &app.statuses,
+                                                        app.store.notify_level(),
+                                                    ));
+                                            }
+                                            app.alert_showing = true;
+                                            app.alert_started = None;
+                                            app.alert_position_mode = true;
+                                        }
+                                        cx.notify();
+                                    });
+                                });
+                                cx.update(|cx| {
+                                    if let Some(shell) = shell.borrow_mut().as_mut() {
+                                        shell.show_alert(cx);
+                                        shell.enter_alert_position(cx);
+                                    }
+                                });
+                                println!("[main] alert position mode start");
+                            }
+                            state::AppAction::AlertPositionMove(dx, dy) => {
+                                cx.update(|_| {
+                                    if let Some(shell) = shell.borrow_mut().as_mut() {
+                                        shell.alert_move_by(dx, dy);
+                                    }
+                                });
+                            }
+                            state::AppAction::AlertPositionCommit => {
+                                cx.update(|cx| {
+                                    if let Some(shell) = shell.borrow_mut().as_mut() {
+                                        shell.save_alert_position(cx);
+                                    }
+                                    refresh_state.update(cx, |app, cx| {
+                                        app.alert_position_mode = false;
+                                        app.alert_showing = false;
+                                        app.alert_started = None;
+                                        app.current_alert = None;
+                                        cx.notify();
+                                    });
+                                });
+                                println!("[main] alert position committed");
+                            }
+                            state::AppAction::AlertPositionCancel => {
+                                cx.update(|cx| {
+                                    if let Some(shell) = shell.borrow_mut().as_mut() {
+                                        shell.cancel_alert_position(cx);
+                                    }
+                                    refresh_state.update(cx, |app, cx| {
+                                        app.alert_position_mode = false;
+                                        app.alert_showing = false;
+                                        app.alert_started = None;
+                                        app.current_alert = None;
+                                        cx.notify();
+                                    });
+                                });
+                                println!("[main] alert position cancelled");
+                            }
+                            state::AppAction::ScalePreviewShow(id) => {
+                                cx.update(|cx| {
+                                    let app = refresh_state.read(cx);
+                                    if id == SurfaceId::Alert
+                                        && (app.alert_showing || app.alert_position_mode)
+                                    {
+                                        return;
+                                    }
+                                    let old = app.scale_preview;
+                                    if let Some(old) = old.filter(|old| *old != id)
+                                        && let Some(shell) = shell.borrow_mut().as_mut()
+                                    {
+                                        if old == SurfaceId::Alert {
+                                            shell.hide_alert(cx);
+                                        } else {
+                                            shell.hide(old);
+                                        }
+                                    }
+                                    refresh_state.update(cx, |app, cx| {
+                                        app.scale_preview = Some(id);
+                                        cx.notify();
+                                    });
+                                    if let Some(shell) = shell.borrow_mut().as_mut() {
+                                        let rows = match id {
+                                            SurfaceId::Popup => displayed_device_count(
+                                                refresh_state.read(cx),
+                                                "display_popup",
+                                            )
+                                            .clamp(1, 3),
+                                            SurfaceId::Tooltip => {
+                                                tooltip_rows(refresh_state.read(cx))
+                                            }
+                                            _ => 1,
+                                        };
+                                        shell.open(cx, id, rows, None);
+                                    }
+                                });
+                                println!("[main] scale preview show {id:?}");
+                            }
+                            state::AppAction::ScalePreviewHide(id) => {
+                                let held = cx.update(|cx| {
+                                    let held = refresh_state.update(cx, |app, cx| {
+                                        if app.scale_preview != Some(id) {
+                                            return false;
+                                        }
+                                        app.scale_preview = None;
+                                        cx.notify();
+                                        true
+                                    });
+                                    if held
+                                        && id != SurfaceId::Tooltip
+                                        && let Some(shell) = shell.borrow_mut().as_mut()
+                                    {
+                                        if id == SurfaceId::Alert {
+                                            shell.hide_alert(cx);
+                                        } else {
+                                            shell.hide(id);
+                                        }
+                                    }
+                                    held
+                                });
+                                if held && id == SurfaceId::Tooltip {
+                                    hide_with_motion(cx, &shell, &refresh_state, id);
+                                }
+                                println!("[main] scale preview hide {id:?}");
+                            }
+                            state::AppAction::RelayoutSettingsSurface(id) => {
+                                cx.update(|cx| {
+                                    if let Some(shell) = shell.borrow_mut().as_mut() {
+                                        let app = refresh_state.read(cx);
+                                        match id {
+                                            SurfaceId::Popup | SurfaceId::Tooltip => {
+                                                let rows = (
+                                                    displayed_device_count(app, "display_popup")
+                                                        .clamp(1, 3),
+                                                    tooltip_rows(app),
+                                                );
+                                                shell.refresh_tray_card_sizes(cx, rows.0, rows.1);
+                                            }
+                                            SurfaceId::Alert if app.scale_preview == Some(id) => {
+                                                shell.relayout_surface(cx, id)
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                });
+                            }
+                            state::AppAction::MainScaleChanged => {
+                                cx.update(|cx| {
+                                    if let Some(shell) = shell.borrow_mut().as_mut() {
+                                        shell.relayout_surface(cx, SurfaceId::Main);
+                                    }
+                                });
+                                println!("[main] main window resized for ui_scale");
+                            }
+                            state::AppAction::Hide(id) => {
+                                if id == SurfaceId::Bg {
+                                    cx.update(|cx| {
+                                        refresh_state.update(cx, |app, cx| {
+                                            if app.clear_background_preview() {
+                                                cx.notify();
+                                            }
+                                        })
+                                    });
+                                }
+                                if id == SurfaceId::Alert {
+                                    // The alert spec has no reaper; parking it hidden
+                                    // would strand the GPU attached forever.
+                                    cx.update(|cx| {
+                                        if let Some(shell) = shell.borrow_mut().as_mut() {
+                                            shell.hide_alert(cx);
+                                        }
+                                    });
+                                } else {
+                                    hide_with_motion(cx, &shell, &refresh_state, id);
+                                }
+                            }
+                            state::AppAction::CloseNow(id) => {
+                                cx.update(|cx| {
+                                    if let Some(shell) = shell.borrow_mut().as_mut() {
+                                        if id == SurfaceId::Alert {
+                                            shell.hide_alert(cx);
+                                        } else {
+                                            shell.close_surface(cx, id);
+                                        }
+                                    }
+                                    refresh_state.update(cx, |app, cx| {
+                                        app.clear_window_motion(id);
+                                        if id == SurfaceId::Inspector {
+                                            app.clear_card_preview();
+                                        }
+                                        cx.notify();
+                                    });
+                                    if crate::fluid::panel(id) {
+                                        cx.default_global::<crate::fluid::Triggers>().release(id);
+                                    }
+                                });
+                            }
+                            state::AppAction::Quit => {
+                                cx.update(|cx| cx.quit());
+                                break;
+                            }
+                            state::AppAction::RefreshNow => {
+                                // 手动刷新：清掉成功读数的最小间隔节流，立刻重新询问设备。
+                                vxe_win::hid::clear_read_throttle();
+                                cx.update(|cx| {
+                                    refresh_state.update(cx, |app, cx| {
+                                        app.begin_refresh();
+                                        cx.notify();
+                                    });
+                                });
+                            }
+                            state::AppAction::OpenConfigDir => {
+                                let dir = vxe_core::config::app_dir().to_path_buf();
+                                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                            }
+                            state::AppAction::SetAutostart(enabled) => {
+                                cx.update(|cx| {
+                                    refresh_state.update(cx, |app, cx| {
+                                        let previous = app
+                                            .store
+                                            .get("autostart")
+                                            .and_then(serde_json::Value::as_bool)
+                                            .unwrap_or(false);
+                                        let result = app
+                                            .store
+                                            .set("autostart", serde_json::json!(enabled))
+                                            .map_err(|error| error.to_string())
+                                            .and_then(|()| {
+                                                if cfg!(debug_assertions) {
+                                                    return Ok(());
+                                                }
+                                                if let Err(error) = std::env::current_exe()
+                                                    .and_then(|exe| {
+                                                        vxe_win::autostart::sync(enabled, &exe)
+                                                    })
+                                                {
+                                                    let rollback = app.store.set(
+                                                        "autostart",
+                                                        serde_json::json!(previous),
+                                                    );
+                                                    return Err(match rollback {
+                                                        Ok(()) => error.to_string(),
+                                                        Err(rollback) => format!(
+                                                            "{error}；回滚配置失败：{rollback}"
+                                                        ),
+                                                    });
+                                                }
+                                                Ok(())
+                                            });
+                                        app.autostart_error = result
+                                            .err()
+                                            .map(|error| format!("开机启动设置失败：{error}"));
+                                        cx.notify();
+                                    })
+                                });
+                            }
+                        }
+                    }
+
+                    // Theme mode (manual / system / schedule): 5 s loop plus an
+                    // immediate re-check after settings write a theme key.
+                    let recheck = cx.update(|cx| refresh_state.read(cx).theme_recheck);
+                    if recheck || last_theme_check.elapsed() >= Duration::from_secs(5) {
+                        last_theme_check = Instant::now();
+                        let switched = cx.update(|cx| {
+                            refresh_state.update(cx, |app, cx| {
+                                app.theme_recheck = false;
+                                let switched = app.apply_resolved_theme();
+                                if switched || recheck {
+                                    cx.notify();
+                                }
+                                switched
+                            })
+                        });
+                        if switched {
+                            println!("[theme] scheduler switched theme");
+                        }
+                    }
+
+                    cx.update(|cx| {
+                        if let Some(shell) = shell.borrow_mut().as_mut() {
+                            shell.sync_taskbar_icons(refresh_state.read(cx).theme);
+                        }
+                    });
+
+                    // Periodic refresh (15–600 s from Store); manual refresh actions
+                    // reset `last_periodic` through the running-refresh guard.
+                    let interval = cx.update(|cx| refresh_state.read(cx).store.refresh_seconds());
+                    if interval != scheduled_interval {
+                        scheduled_interval = interval;
+                        last_periodic = Instant::now();
+                    }
+                    let busy = cx.update(|cx| refresh_state.read(cx).refreshing);
+                    if !busy && last_periodic.elapsed() >= Duration::from_secs(interval.max(1)) {
+                        cx.update(|cx| {
+                            refresh_state.update(cx, |app, cx| {
+                                app.begin_refresh();
+                                cx.notify();
+                            });
+                        });
+                        last_periodic = Instant::now();
+                    }
+
+                    if let Some(rx) = &tray_rx {
+                        while let Ok(event) = rx.try_recv() {
+                            match event {
+                                vxe_win::tray::TrayEvent::LeftClick => {
+                                    if last_left.elapsed() < Duration::from_millis(200) {
+                                        continue;
+                                    }
+                                    last_left = Instant::now();
+                                    popup_blur = PopupBlur::default();
+                                    let rows = cx.update(|cx| {
+                                        refresh_state.update(cx, |app, cx| {
+                                            if matches!(
+                                                app.scale_preview,
+                                                Some(SurfaceId::Popup | SurfaceId::Tooltip)
+                                            ) {
+                                                app.scale_preview = None;
+                                                cx.notify();
+                                            }
+                                        });
+                                        if let Some(shell) = shell.borrow_mut().as_mut() {
+                                            shell.hide(SurfaceId::Tooltip);
+                                            shell.hide(SurfaceId::Menu);
+                                        }
+                                        let app = refresh_state.read(cx);
+                                        let connected = app
+                                            .store
+                                            .get("display_popup")
+                                            .and_then(serde_json::Value::as_str)
+                                            == Some("connected");
+                                        app.statuses
+                                            .iter()
+                                            .filter(|status| {
+                                                !connected || status.state != BatteryState::Absent
+                                            })
+                                            .count()
+                                    });
+                                    show_surface(
+                                        cx,
+                                        &shell,
+                                        &refresh_state,
+                                        SurfaceId::Popup,
+                                        rows,
+                                    )
+                                    .await;
+                                    cx.update(|cx| {
+                                        refresh_state.update(cx, |app, cx| {
+                                            if app.begin_refresh() {
+                                                cx.notify();
+                                            }
+                                        })
+                                    });
+                                }
+                                vxe_win::tray::TrayEvent::HoverEnter => {
+                                    tray_hovered = true;
+                                    println!("[hover] tray enter");
+                                }
+                                vxe_win::tray::TrayEvent::HoverLeave => {
+                                    tray_hovered = false;
+                                    println!("[hover] tray leave");
+                                    if cx.update(|cx| {
+                                        refresh_state.read(cx).scale_preview
+                                            != Some(SurfaceId::Tooltip)
+                                    }) {
+                                        hide_with_motion(
+                                            cx,
+                                            &shell,
+                                            &refresh_state,
+                                            SurfaceId::Tooltip,
+                                        );
+                                    }
+                                }
+                                vxe_win::tray::TrayEvent::RightClick => {
+                                    cx.update(|_| {
+                                        if let Some(shell) = shell.borrow_mut().as_mut() {
+                                            shell.hide(SurfaceId::Tooltip);
+                                            shell.hide(SurfaceId::Popup);
+                                        }
+                                    });
+                                    show_surface(cx, &shell, &refresh_state, SurfaceId::Menu, 1)
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+
+                    let popup_focus = cx.update(|cx| {
+                        let app = refresh_state.read(cx);
+                        if app.scale_preview == Some(SurfaceId::Popup)
+                            || app.window_is_leaving(SurfaceId::Popup)
+                        {
+                            return None;
+                        }
+                        shell.borrow().as_ref().and_then(Shell::popup_focused)
+                    });
+                    if popup_blur.update(Instant::now(), popup_focus) {
+                        hide_with_motion(cx, &shell, &refresh_state, SurfaceId::Popup);
+                    }
+
+                    if hover_poll.elapsed() >= Duration::from_millis(80) {
+                        hover_poll = Instant::now();
+                        let (anchor, hold, open, leaving, delay, rows) = cx.update(|cx| {
+                            let app = refresh_state.read(cx);
+                            let current = shell.borrow();
+                            let current = current.as_ref();
+                            (
+                                current.and_then(|shell| tray_hover_target(shell, tray_hovered)),
+                                app.scale_preview == Some(SurfaceId::Tooltip),
+                                current.is_some_and(|s| s.surface_visible(SurfaceId::Tooltip)),
+                                app.window_is_leaving(SurfaceId::Tooltip),
+                                Duration::from_secs_f64(app.store.hover_delay()),
+                                tooltip_rows(app),
+                            )
+                        });
+                        let action = tooltip_dwell.update(
+                            hover_poll,
+                            delay,
+                            !hold && anchor.is_some(),
+                            open && !hold,
+                            leaving,
+                        );
+                        if action == HoverAction::Hide {
+                            hide_with_motion(cx, &shell, &refresh_state, SurfaceId::Tooltip);
+                        }
+                        if !hold
+                            && anchor.is_some()
+                            && !gpu_attached(&shell)
+                            && !prewarming.replace(true)
+                        {
+                            let prewarming = prewarming.clone();
+                            let shell = shell.clone();
+                            cx.spawn(async move |cx| {
+                                attach_windowing(cx, &shell).await;
+                                prewarming.set(false);
+                            })
+                            .detach();
+                        }
+                        if action == HoverAction::Show && gpu_attached(&shell) {
+                            cx.update(|cx| {
+                                if let Some(current) = shell.borrow_mut().as_mut()
+                                    && let Some(rect) = tray_hover_target(current, tray_hovered)
+                                {
+                                    current.open_hover(cx, rows, rect);
+                                    start_motion_ticker(cx, &refresh_state);
+                                }
+                            });
+                        }
+                    }
+
+                    let hotkey_pressed = shell
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(Shell::take_hotkey_event);
+                    if hotkey_pressed {
+                        show_surface(cx, &shell, &refresh_state, SurfaceId::Main, 1).await;
+                    }
+
+                    let mut forwarded_args = Vec::new();
+                    if let Some(guard) = instance.borrow().as_ref() {
+                        while let Ok(forwarded) = guard.second_args_rx().try_recv() {
+                            forwarded_args.push(forwarded);
+                        }
+                    }
+                    for forwarded in forwarded_args {
+                        if !forwarded.iter().any(|arg| arg == "--tray") {
+                            show_surface(cx, &shell, &refresh_state, SurfaceId::Main, 1).await;
+                        }
+                    }
+
+                    // Real refresh results arrive here; notify every observing view.
+                    // The tray is re-derived every tick so settings changes
+                    // (style, good/warn tiers, level source) land in 50 ms;
+                    // `Shell::refresh_tray` skips unchanged keys. The same beat
+                    // advances the Step 7C alert queue (5850 ms per capsule).
+                    let ticks = cx.update(|cx| {
+                        let (refreshed, ticks) = refresh_state.update(cx, |app, cx| {
+                            let refreshed = app.poll_refresh();
+                            let ticks = app.poll_alert_tick(Instant::now());
+                            if refreshed || !ticks.is_empty() {
+                                cx.notify();
+                            }
+                            (refreshed, ticks)
+                        });
+                        if let Some(shell) = shell.borrow_mut().as_mut() {
+                            let app = refresh_state.read(cx);
+                            shell.refresh_tray(app);
+                            if refreshed {
+                                let rows = (
+                                    displayed_device_count(app, "display_popup"),
+                                    tooltip_rows(app),
+                                );
+                                shell.refresh_tray_card_sizes(cx, rows.0, rows.1);
+                            }
+                        }
+                        if refreshed {
+                            last_periodic = Instant::now();
+                        }
+                        ticks
+                    });
+
+                    // Window / tray / sound effects for the alert timeline. The
+                    // `alert_mode` mapping is applied on every shown capsule:
+                    // popup = window + sound, tray = blink only, both = all three.
+                    for tick in ticks {
+                        match tick {
+                            AlertTick::Show(payload) => {
+                                let (mode, sound, sound_file, blink_seconds, icon_style) = cx
+                                    .update(|cx| {
+                                        let app = refresh_state.read(cx);
+                                        (
+                                            AlertMode::parse(app.store.alert_mode()),
+                                            app.store.alert_sound(),
+                                            app.store.alert_sound_file(),
+                                            app.store.tray_blink_seconds() as u32,
+                                            IconStyle::parse(app.store.tray_icon_style()),
+                                        )
+                                    });
+                                println!(
+                                    "[alert] show device={} level={} mode={:?}",
+                                    payload.device, payload.battery, mode
+                                );
+                                if mode.shows_popup() {
+                                    show_alert_surface(cx, &shell, &refresh_state).await;
+                                    if sound {
+                                        let played = cx.update(|_| {
+                                            shell.borrow().as_ref().is_some_and(|shell| {
+                                                shell.play_alert_sound(&sound_file)
+                                            })
+                                        });
+                                        println!("[alert] sound file={sound_file} played={played}");
+                                    }
+                                }
+                                if mode.blinks_tray() {
+                                    let blinked = cx.update(|_| {
+                                        shell.borrow().as_ref().is_some_and(|shell| {
+                                            shell.blink_tray(blink_seconds, icon_style)
+                                        })
+                                    });
+                                    println!(
+                                        "[alert] tray blink {blink_seconds}s style={} ok={blinked}",
+                                        icon_style.as_str()
+                                    );
+                                }
+                            }
+                            AlertTick::ShowTest { payload, sound } => {
+                                println!(
+                                    "[alert] test popup device={} level={}",
+                                    payload.device, payload.battery
+                                );
+                                show_alert_surface(cx, &shell, &refresh_state).await;
+                                if let Some(file) = sound {
+                                    let played = shell
+                                        .borrow()
+                                        .as_ref()
+                                        .is_some_and(|shell| shell.play_alert_sound(&file));
+                                    println!("[alert] test sound played={played}");
+                                }
+                            }
+                            AlertTick::Hide => {
+                                cx.update(|cx| {
+                                    if let Some(shell) = shell.borrow_mut().as_mut() {
+                                        shell.hide_alert(cx);
+                                    }
+                                });
+                                println!("[alert] hide");
+                            }
+                            AlertTick::Blink { seconds, style } => {
+                                let blinked = cx.update(|_| {
+                                    shell
+                                        .borrow()
+                                        .as_ref()
+                                        .is_some_and(|shell| shell.blink_tray(seconds, style))
+                                });
+                                println!(
+                                    "[alert] tray blink {seconds}s style={} ok={blinked}",
+                                    style.as_str()
+                                );
+                            }
+                        }
+                    }
+
+                    let detach = cx.update(|cx| {
+                        shell
+                            .borrow_mut()
+                            .as_mut()
+                            .is_some_and(|shell| shell.reap(cx))
+                    });
+                    if detach {
+                        let result = cx
+                            .update(|cx| cx.request_windowing(WindowingRequest::Headless))
+                            .await;
+                        match result {
+                            Ok(()) => cx.update(|cx| {
+                                if let Some(shell) = shell.borrow_mut().as_mut() {
+                                    shell.on_detached(cx);
+                                }
+                            }),
+                            Err(error) => println!("[main] idle detach failed: {error:#}"),
+                        }
+                    }
+                }
+            })
+            .detach();
+        });
+
+    if let Some(mut shell) = shell.borrow_mut().take() {
+        shell.shutdown();
+    }
+    if let Some(guard) = instance.borrow_mut().take() {
+        guard.shutdown();
+    }
+}
+
+/// Debug-build QA hook: load the original-baseline fixture statuses for pixel diffs.
+///
+/// `VXE_GPUI_STATUSES` points at `fixtures/device_statuses.json`;
+/// `VXE_GPUI_SCENARIO` selects the scenario key (default `devices-3`). Ignored
+/// entirely in release builds.
+fn qa_fixture_statuses() -> Option<Vec<vxe_core::battery::DeviceStatus>> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let path = std::env::var("VXE_GPUI_STATUSES").ok()?;
+    let scenario = std::env::var("VXE_GPUI_SCENARIO").unwrap_or_else(|_| "devices-3".to_owned());
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("[main] QA statuses unreadable ({path}): {error}");
+            return None;
+        }
+    };
+    let json: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(json) => json,
+        Err(error) => {
+            eprintln!("[main] QA statuses invalid JSON: {error}");
+            return None;
+        }
+    };
+    let list = json.get(&scenario)?.clone();
+    match serde_json::from_value(list) {
+        Ok(statuses) => Some(statuses),
+        Err(error) => {
+            eprintln!("[main] QA statuses scenario {scenario} invalid: {error}");
+            None
+        }
+    }
+}
+
+/// Debug-build QA hook: pin the alert payload for static parity captures.
+///
+/// `VXE_GPUI_ALERT="<device>:<level>[:<color>]"`, e.g. `设备:20:red` matches the
+/// Original baseline alert golden. Ignored entirely in release builds.
+fn qa_fixture_alert() -> Option<vxe_core::refresh_policy::AlertPayload> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let raw = std::env::var("VXE_GPUI_ALERT").ok()?;
+    let mut parts = raw.split(':');
+    let device = parts.next().filter(|part| !part.is_empty())?;
+    let battery = parts.next().and_then(|part| part.parse::<u8>().ok())?;
+    let color = parts
+        .next()
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned);
+    Some(vxe_core::refresh_policy::AlertPayload::new(
+        device, battery, color,
+    ))
+}
+
+fn gpu_attached(shell: &SharedShell) -> bool {
+    shell
+        .borrow()
+        .as_ref()
+        .is_some_and(|shell| shell.gpu_attached())
+}
+
+/// Tooltip row count: display_tip filtered, clamped to the card's 1..=6 rows.
+fn tooltip_rows(app: &AppState) -> usize {
+    displayed_device_count(app, "display_tip").clamp(1, 6)
+}
+
+fn displayed_device_count(app: &AppState, key: &str) -> usize {
+    let connected = app.store.get(key).and_then(|value| value.as_str()) == Some("connected");
+    app.statuses
+        .iter()
+        .filter(|status| !connected || status.state != BatteryState::Absent)
+        .count()
+}
+
+fn tray_hover_target(shell: &Shell, tray_hovered: bool) -> Option<(i32, i32, i32, i32)> {
+    if [SurfaceId::Popup, SurfaceId::Menu, SurfaceId::Add]
+        .into_iter()
+        .any(|id| shell.surface_visible(id))
+    {
+        return None;
+    }
+    let rect = shell.tray_rect();
+    let qa = shell::qa_tray_hover();
+    let cursor = vxe_win::winutil::cursor_pos();
+    let cursor_inside =
+        rect.is_some_and(|rect| cursor.is_some_and(|pos| shell::point_in_rect(rect, pos)));
+    // NIN_POPUPOPEN/CLOSE tell us the pointer is on the icon even when
+    // `Shell_NotifyIconGetRect` fails (overflow panel); fall back to a small
+    // cursor rect for anchoring in that case.
+    if !qa && !tray_hovered && !cursor_inside {
+        return None;
+    }
+    let anchor = match rect {
+        Some(rect) if !vxe_win::tray::rect_looks_like_chevron(rect.2 - rect.0, rect.3 - rect.1) => {
+            rect
+        }
+        _ => {
+            let (x, y) = cursor?;
+            (x - 16, y - 16, x + 16, y + 16)
+        }
+    };
+    if qa {
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .is_multiple_of(10)
+        {
+            println!(
+                "[hover] anchor={anchor:?} entered={tray_hovered} rect={rect:?} gpu={}",
+                shell.gpu_attached()
+            );
+        }
+    }
+    Some(anchor)
+}
+
+fn hide_with_motion(
+    cx: &mut AsyncApp,
+    shell: &SharedShell,
+    state: &Entity<AppState>,
+    id: SurfaceId,
+) {
+    let generation = cx.update(|cx| {
+        if !shell
+            .borrow()
+            .as_ref()
+            .is_some_and(|shell| shell.surface_visible(id))
+            || state.read(cx).window_is_leaving(id)
+        {
+            return None;
+        }
+        let flight = shell.borrow().as_ref().and_then(|s| s.flight(cx, id, true));
+        let handle = shell.borrow().as_ref().and_then(|s| s.motion_window(id));
+        let landing = flight.and_then(|f| {
+            let (hwnd, true) = shell.borrow().as_ref()?.main_surface()? else {
+                return None;
+            };
+            services::theme_reveal::landing_backdrop(hwnd, f.source)
+        });
+        if let (Some(f), Some(handle)) = (flight, handle) {
+            let _ = handle.update(cx, |_, window, cx| {
+                f.set_bounds(f.canvas(), window, cx);
+                vxe_win::hwnd::Surface::from_raw(f.hwnd).clear_shape();
+            });
+        }
+        let generation = state.update(cx, |app, cx| {
+            let generation = app.begin_window_leave(id);
+            if let Some(motion) = app.window_motion.get_mut(&id) {
+                motion.flight = flight;
+                motion.landing = landing;
+                if flight.is_some() {
+                    motion.fade_from = None;
+                }
+                motion.window = handle;
+            }
+            cx.notify();
+            generation
+        });
+        start_motion_ticker(cx, state);
+        Some((generation, state.read(cx).window_motion[&id].duration_ms()))
+    });
+    let Some((generation, ms)) = generation else {
+        return;
+    };
+    let shell = shell.clone();
+    let state = state.clone();
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(ms))
+            .await;
+        let queued = cx.update(|cx| {
+            let app = state.read(cx);
+            if app.motion_freeze.is_some()
+                || !app.is_current_motion(id, generation)
+                || app.window_motion[&id].flight.is_none()
+            {
+                return false;
+            }
+            let main = shell
+                .borrow()
+                .as_ref()
+                .and_then(|s| s.motion_window(SurfaceId::Main));
+            let Some(main) = main else { return false };
+            let shell = shell.clone();
+            let state = state.clone();
+            main.update(cx, |_, window, _| {
+                window.on_next_frame(move |window, cx| {
+                    let app = state.read(cx);
+                    if app.motion_freeze.is_some() || !app.is_current_motion(id, generation) {
+                        return;
+                    }
+                    cx.default_global::<fluid::Triggers>().release(id);
+                    window.refresh();
+                    // GPUI presents the dirty window before the next foreground task runs.
+                    cx.spawn(async move |cx| {
+                        cx.update(|cx| finish_leave(cx, &shell, &state, id, generation));
+                    })
+                    .detach();
+                });
+                window.refresh();
+            })
+            .is_ok()
+        });
+        if queued {
+            // A minimized or closed main window may never get the requested frame.
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+        }
+        cx.update(|cx| finish_leave(cx, &shell, &state, id, generation));
+    })
+    .detach();
+}
+
+fn finish_leave(
+    cx: &mut gpui::App,
+    shell: &SharedShell,
+    state: &Entity<AppState>,
+    id: SurfaceId,
+    generation: u64,
+) {
+    let app = state.read(cx);
+    if app.motion_freeze.is_some() || !app.is_current_motion(id, generation) {
+        return;
+    }
+    if let Some(shell) = shell.borrow_mut().as_mut() {
+        if id == SurfaceId::Bg || app.window_motion[&id].flight.is_some() {
+            shell.close_surface(cx, id);
+        } else {
+            shell.hide(id);
+        }
+    }
+    if fluid::panel(id) {
+        cx.default_global::<fluid::Triggers>().release(id);
+    }
+    state.update(cx, |app, cx| {
+        app.clear_window_motion(id);
+        if id == SurfaceId::Inspector {
+            app.clear_card_preview();
+        }
+        cx.notify();
+    });
+}
+
+async fn attach_windowing(cx: &mut AsyncApp, shell: &SharedShell) -> bool {
+    if !gpu_attached(shell) {
+        let attached = cx
+            .update(|cx| {
+                cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect()))
+            })
+            .await;
+        match attached {
+            Ok(()) => {
+                cx.update(|_| {
+                    if let Some(shell) = shell.borrow_mut().as_mut() {
+                        shell.on_attached();
+                    }
+                });
+            }
+            Err(error) => {
+                println!("[main] attach failed: {error:#}");
+                return false;
+            }
+        }
+    }
+    true
+}
+
+async fn show_surface(
+    cx: &mut AsyncApp,
+    shell: &SharedShell,
+    state: &Entity<AppState>,
+    id: SurfaceId,
+    rows: usize,
+) {
+    if !attach_windowing(cx, shell).await {
+        return;
+    }
+    cx.update(|cx| {
+        if let Some(shell) = shell.borrow_mut().as_mut() {
+            shell.open(cx, id, rows, None);
+        }
+        start_motion_ticker(cx, state);
+    });
+    let spec = window_spec(id);
+    println!("[main] opened {} (rows={rows})", spec.api_label());
+}
+
+/// Show the low-battery capsule from the alert queue (Step 7C).
+///
+/// Attaches the GPU when the idle reaper detached it, then lets
+/// [`Shell::show_alert`] drop the previous hidden capsule (its NotificationView
+/// timeline has already settled) and open a fresh one for the queued payload.
+async fn show_alert_surface(cx: &mut AsyncApp, shell: &SharedShell, state: &Entity<AppState>) {
+    if !gpu_attached(shell) {
+        let attached = cx
+            .update(|cx| {
+                cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect()))
+            })
+            .await;
+        match attached {
+            Ok(()) => {
+                cx.update(|_| {
+                    if let Some(shell) = shell.borrow_mut().as_mut() {
+                        shell.on_attached();
+                    }
+                });
+            }
+            Err(error) => {
+                println!("[main] alert attach failed: {error:#}");
+                return;
+            }
+        }
+    }
+    cx.update(|cx| {
+        let was_preview = state.update(cx, |app, cx| {
+            if app.scale_preview != Some(SurfaceId::Alert) {
+                return false;
+            }
+            app.scale_preview = None;
+            cx.notify();
+            true
+        });
+        if let Some(shell) = shell.borrow_mut().as_mut() {
+            if was_preview {
+                shell.hide_alert(cx);
+            }
+            shell.show_alert(cx);
+        }
+        start_motion_ticker(cx, state);
+    });
+    println!("[main] opened alert (notification capsule)");
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn only_immediate_window_requests_need_gpu_at_launch() {
+        for (explicit, all, cycle_open, wants_window) in [
+            (false, false, None, false),
+            (true, false, None, true),
+            (false, true, None, true),
+            (false, false, Some(1), true),
+        ] {
+            assert_eq!(
+                startup_needs_windowing(explicit, all, cycle_open),
+                wants_window
+            );
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod icon_tests {
+    use windows::Win32::System::LibraryLoader::{FindResourceW, GetModuleHandleW};
+    use windows::Win32::UI::WindowsAndMessaging::RT_GROUP_ICON;
+    use windows::core::PCWSTR;
+
+    #[test]
+    fn application_pe_contains_all_three_icon_groups() {
+        // SAFETY: The null name selects the current executable; the group names
+        // are numeric resource IDs, not pointers to strings.
+        unsafe {
+            let module = GetModuleHandleW(None).expect("test executable has a module handle");
+            for id in [1u16, 2, 3] {
+                assert!(
+                    !FindResourceW(Some(module), PCWSTR(id as _), RT_GROUP_ICON).is_invalid(),
+                    "missing icon group {id} from the executable"
+                );
+            }
+        }
+    }
+}

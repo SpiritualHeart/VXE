@@ -1,0 +1,15 @@
+[package]
+name = "vxe-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+vxe-core.workspace = true
+image.workspace = true
+rayon.workspace = true
+gpui.workspace = true
+gpui-base.workspace = true
+
+[dev-dependencies]
+gpui_platform.workspace = true
+raw-window-handle.workspace = true

@@ -21,16 +21,16 @@
   --focus-shadow: 0 0 0 3px rgba(106, 166, 245, 20%), inset 0 1px 0 rgba(255, 255, 255, 18%);
   --focus-ring: var(--focus-shadow);
 
-  /* ===== 语义色 ===== */
-  --green: #3cc98a;
-  --green-text: #5bd6a0;
-  --red: #f08a8a;
-  --red-text: #f5a3a3;
-  --amber: #f0b45c;
-  --amber-text: #f5c57e;
-  --batt-good: #3cc98a;
-  --batt-mid: #4f97ee;
-  --batt-low: #f08a8a;
+  /* ===== 语义色（深空科技 B） ===== */
+  --green: #4ade80;
+  --green-text: #6ee7a8;
+  --red: #ff6b6b;
+  --red-text: #ff9b9b;
+  --amber: #ffb020;
+  --amber-text: #ffd07a;
+  --batt-good: #4ade80;
+  --batt-mid: #4c8dff;
+  --batt-low: #ff6b6b;
   --batt-faint: #7c8492;
   --good: var(--batt-good);
   --mid: var(--batt-mid);
@@ -41,12 +41,12 @@
   --ink-low: var(--red-text);
   --ink-sleep: var(--amber-text);
 
-  /* ===== 六色强调板 ===== */
-  --acc-blue: #6aa6f5;
-  --acc-cyan: #4cc9dd;
-  --acc-violet: #a78bfa;
-  --acc-amber: #f0b45c;
-  --acc-green: #3cc98a;
+  /* ===== 六色强调板（深空科技 B） ===== */
+  --acc-blue: #4c8dff;
+  --acc-cyan: #2dd4bf;
+  --acc-violet: #9d7cff;
+  --acc-amber: #ffb020;
+  --acc-green: #4ade80;
   --pal-blue: var(--acc-blue);
   --pal-red: var(--red);
   --pal-green: var(--acc-green);
@@ -131,10 +131,10 @@
   --card-btn: var(--ctrl-bg);
   --stepper-hover: rgba(255, 255, 255, 12%);
 
-  --cta-bg: linear-gradient(180deg, #ececec, #e2e2e2);
-  --cta-fg: #212121;
-  --cta-line: rgba(255, 255, 255, 20%);
-  --cta-shadow: inset 0 1px 0 rgba(255, 255, 255, 22%);
+  --cta-bg: var(--ctrl-bg);
+  --cta-fg: var(--ink);
+  --cta-line: var(--ctrl-line);
+  --cta-shadow: var(--ctrl-shadow);
   --cta-shadow-hover: inset 0 1px 0 rgba(255, 255, 255, 26%);
 
   --seg-bg: rgba(255, 255, 255, 6%);
@@ -147,8 +147,8 @@
   --toggle-track: rgba(255, 255, 255, 14%);
   --toggle-line: rgba(255, 255, 255, 16%);
   --toggle-knob: #f4f6f9;
-  --switch-bg: #e8e8e8;
-  --switch-fg: #212121;
+  --switch-bg: var(--card);
+  --switch-fg: var(--ink);
 
   /* ===== 侧栏导航光轨 ===== */
   --nav-line: rgba(255, 255, 255, 14%);
@@ -224,28 +224,28 @@
   --focus: #2f80e4;
   --focus-shadow: 0 0 0 3px rgba(47, 128, 228, 16%), inset 0 1px 0 rgba(255, 255, 255, 70%);
 
-  /* ===== 语义色 ===== */
-  --green: #22a06b;
-  --green-text: #1a7c55;
-  --red: #d37070;
-  --red-text: #b95454;
-  --amber: #b8863a;
-  --amber-text: #8a5f1c;
-  --batt-good: #22a06b;
-  --batt-mid: #2f80e4;
-  --batt-low: #d37070;
+  /* ===== 语义色（深空科技 B） ===== */
+  --green: #4ade80;
+  --green-text: #1a9e57;
+  --red: #ff6b6b;
+  --red-text: #d34f4f;
+  --amber: #ffb020;
+  --amber-text: #b07a10;
+  --batt-good: #4ade80;
+  --batt-mid: #4c8dff;
+  --batt-low: #ff6b6b;
   --batt-faint: #a5abb6;
   --ink-good: var(--green-text);
-  --ink-mid: #1b5fae;
+  --ink-mid: #2e6fe0;
   --ink-low: var(--red-text);
   --ink-sleep: var(--amber-text);
 
-  /* ===== 六色强调板 ===== */
-  --acc-blue: #2f80e4;
-  --acc-cyan: #1e8fa4;
-  --acc-violet: #7a63c6;
-  --acc-amber: #b0802c;
-  --acc-green: #22a06b;
+  /* ===== 六色强调板（深空科技 B） ===== */
+  --acc-blue: #4c8dff;
+  --acc-cyan: #2dd4bf;
+  --acc-violet: #9d7cff;
+  --acc-amber: #ffb020;
+  --acc-green: #4ade80;
 
   --ring-track: rgba(150, 158, 175, 30%);
   --bar-track: rgba(140, 150, 170, 28%);
@@ -292,10 +292,10 @@
   --ctrl-shadow-hover: inset 0 1px 0 rgba(255, 255, 255, 85%);
   --stepper-hover: rgba(255, 255, 255, 82%);
 
-  --cta-bg: linear-gradient(180deg, #202228, #141519);
-  --cta-fg: #ffffff;
-  --cta-line: rgba(255, 255, 255, 10%);
-  --cta-shadow: inset 0 1px 0 rgba(255, 255, 255, 14%);
+  --cta-bg: var(--ctrl-bg);
+  --cta-fg: var(--ink);
+  --cta-line: var(--ctrl-line);
+  --cta-shadow: var(--ctrl-shadow);
   --cta-shadow-hover: inset 0 1px 0 rgba(255, 255, 255, 18%);
 
   --seg-bg: rgba(150, 158, 175, 16%);
@@ -308,8 +308,8 @@
   --toggle-track: rgba(140, 150, 170, 30%);
   --toggle-line: rgba(255, 255, 255, 60%);
   --toggle-knob: #ffffff;
-  --switch-bg: #212121;
-  --switch-fg: #e8e8e8;
+  --switch-bg: var(--card);
+  --switch-fg: var(--ink);
 
   /* ===== 侧栏导航光轨 ===== */
   --nav-line: rgba(120, 120, 130, 18%);
