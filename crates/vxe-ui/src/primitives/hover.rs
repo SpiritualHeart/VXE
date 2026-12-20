@@ -94,6 +94,8 @@ pub fn hover_step(progress: f32, target: f32, dt_ms: f32, duration_ms: f32) -> f
 
 struct HoverFadeState {
     progress: f32,
+    /// Target the current progress is heading toward (0 or 1).
+    target: f32,
     hovered: Rc<Cell<bool>>,
     last_frame: Instant,
 }
@@ -121,13 +123,22 @@ impl Element for HoverFade {
             let now = Instant::now();
             let mut state: HoverFadeState = state.unwrap_or_else(|| HoverFadeState {
                 progress: 0.0,
+                target: 0.0,
                 hovered: Rc::new(Cell::new(false)),
                 last_frame: now,
             });
-            let dt_ms = now.duration_since(state.last_frame).as_secs_f32() * 1000.0;
-            state.last_frame = now;
             let target = if state.hovered.get() { 1.0 } else { 0.0 };
-            state.progress = if cx.reduce_motion() {
+            // A hover flip after an idle stretch must not count the whole idle
+            // time as animation progress (that made the fade jump to the end).
+            let dt_ms = if target != state.target {
+                state.target = target;
+                0.0
+            } else {
+                now.duration_since(state.last_frame).as_secs_f32() * 1000.0
+            };
+            state.last_frame = now;
+            let instant = cx.reduce_motion() || crate::motion::instant_buttons();
+            state.progress = if instant {
                 target
             } else {
                 hover_step(state.progress, target, dt_ms, self.duration_ms)

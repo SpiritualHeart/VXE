@@ -22,31 +22,29 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use vxe_core::tray_icon::{self, IconStyle};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_BITFIELDS, BITMAPINFO, BITMAPV5HEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
     DeleteObject, HGDIOBJ,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
     NIN_POPUPCLOSE, NIN_POPUPOPEN, NIN_SELECT, NOTIFY_ICON_DATA_FLAGS, NOTIFYICON_VERSION_4,
     NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChangeWindowMessageFilterEx, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyWindow, DispatchMessageW, GetMessageW, HICON, ICONINFO, KillTimer, MSG, MSGFLT_ALLOW,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer,
-    TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_TIMER,
-    WNDCLASSW, WNDPROC, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    ChangeWindowMessageFilterEx, CreateIconIndirect, DefWindowProcW, DestroyIcon, DestroyWindow,
+    HICON, ICONINFO, KillTimer, MSGFLT_ALLOW, PostMessageW, PostQuitMessage,
+    RegisterWindowMessageW, SetTimer, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_TIMER,
 };
 use windows::core::{GUID, PCWSTR};
+
+use crate::hidden_window::{HiddenWindow, message_loop, unique_class, wide};
 
 /// Side length of every tray frame (matches `vxe_core::tray_icon`).
 pub const ICON_SIDE: u32 = tray_icon::ICON_SIZE;
@@ -68,8 +66,6 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 /// `NIN_KEYSELECT` is absent from the windows 0.62 metadata; shellapi.h defines
 /// it as `NIN_SELECT + 1`.
 const NIN_KEYSELECT: u32 = 1025;
-
-static CLASS_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// User-visible tray interactions. The raw icon rect is queried on demand via
 /// [`TrayHandle::icon_rect`] instead of being pushed with every event.
@@ -230,12 +226,6 @@ impl TrayHandle {
             },
             reply_rx,
         )
-    }
-
-    /// Starts a low-battery blink using the bolt (`Bolt`) alert frames.
-    /// Use [`Self::blink_with_style`] to blink the configured icon style.
-    pub fn blink(&self, seconds: u32) -> bool {
-        self.blink_with_style(seconds, IconStyle::Bolt)
     }
 
     /// Starts (or restarts) a blink with explicit alert frames.
@@ -492,17 +482,31 @@ impl Tray {
             return false;
         };
         let previous = self.icon;
+        if self.blink_timer {
+            // The blink frames keep showing; swap the stored icon (destroy the
+            // old one only after it is no longer the stored icon).
+            self.icon = next;
+            // SAFETY: `previous` was created by `make_hicon` on this thread and
+            // is no longer referenced anywhere.
+            unsafe {
+                let _ = DestroyIcon(previous);
+            }
+            return true;
+        }
+        if !self.modify_icon(next) {
+            // SAFETY: the shell rejected/wouldn't take `next`; it was never exposed.
+            unsafe {
+                let _ = DestroyIcon(next);
+            }
+            return false;
+        }
         self.icon = next;
-        // SAFETY: `previous` was created by `make_hicon` on this thread and is
-        // no longer referenced by the shell after the replacement below.
+        // SAFETY: `previous` is no longer referenced by the shell after the
+        // successful replacement above.
         unsafe {
             let _ = DestroyIcon(previous);
         }
-        if self.blink_timer {
-            // The blink frames keep showing; the new icon is restored at the end.
-            return true;
-        }
-        self.modify_icon(self.icon)
+        true
     }
 
     fn start_blink(&mut self, seconds: u32, style: IconStyle) -> bool {
@@ -674,7 +678,8 @@ fn build_state(
     commands: Receiver<TrayCommand>,
     events: Sender<TrayEvent>,
 ) -> Result<TrayState, TrayError> {
-    let window = HiddenWindow::create("VXE.Tray.", "VXE tray icon", Some(window_proc))
+    let class = unique_class("VXE.Tray.");
+    let window = HiddenWindow::create(&class, "VXE tray icon", Some(window_proc))
         .map_err(TrayError::Window)?;
 
     let taskbar_name = wide("TaskbarCreated");
@@ -725,25 +730,6 @@ fn build_state(
     })
 }
 
-fn message_loop() {
-    let mut message = MSG::default();
-    loop {
-        // SAFETY: `message` is a valid MSG; (None, 0, 0) retrieves all thread messages.
-        let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
-        if result.0 == 0 {
-            break; // WM_QUIT
-        }
-        if result.0 == -1 {
-            break;
-        }
-        // SAFETY: standard translation/dispatch for the message just retrieved.
-        unsafe {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-}
-
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     msg: u32,
@@ -755,7 +741,7 @@ unsafe extern "system" fn window_proc(
             TRAY.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
                     state.tray.shutdown_icon();
-                    state.tray.window.window_created = false;
+                    state.tray.window.mark_destroyed();
                 }
             });
             // SAFETY: `hwnd` belongs to this window procedure and stays valid
@@ -840,96 +826,6 @@ fn wake(hwnd: isize) {
     }
 }
 
-/// Hidden top-level `WS_POPUP` window used as the shell callback target.
-/// `HWND_MESSAGE` is intentionally avoided (see module docs).
-struct HiddenWindow {
-    hinstance: HINSTANCE,
-    class_name: Vec<u16>,
-    class_registered: bool,
-    hwnd: HWND,
-    window_created: bool,
-}
-
-impl HiddenWindow {
-    fn create(prefix: &str, title: &str, proc: WNDPROC) -> Result<Self, String> {
-        // SAFETY: a null module name requests the current process module.
-        let module = unsafe { GetModuleHandleW(PCWSTR::null()) }
-            .map_err(|error| format!("GetModuleHandleW: {error}"))?;
-        let hinstance = HINSTANCE(module.0);
-
-        let class_name = wide(&format!(
-            "{prefix}{}",
-            CLASS_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        // SAFETY: WNDCLASSW is plain data; zeroed is the documented "not set" state.
-        let wndclass = WNDCLASSW {
-            lpfnWndProc: proc,
-            hInstance: hinstance,
-            lpszClassName: PCWSTR(class_name.as_ptr()),
-            ..unsafe { std::mem::zeroed() }
-        };
-        // SAFETY: `class_name` is NUL-terminated and outlives the registration
-        // (kept in `Self` until UnregisterClassW in Drop).
-        let atom = unsafe { RegisterClassW(&wndclass) };
-        if atom == 0 {
-            return Err(format!(
-                "RegisterClassW: {}",
-                windows::core::Error::from_thread()
-            ));
-        }
-        let mut window = Self {
-            hinstance,
-            class_name,
-            class_registered: true,
-            hwnd: HWND::default(),
-            window_created: false,
-        };
-
-        let title = wide(title);
-        // SAFETY: class/title are NUL-terminated; the parent is None, so this is
-        // a hidden top-level WS_POPUP window (required for TaskbarCreated).
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                PCWSTR(window.class_name.as_ptr()),
-                PCWSTR(title.as_ptr()),
-                WS_POPUP,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                Some(hinstance),
-                None,
-            )
-        }
-        .map_err(|error| format!("CreateWindowExW: {error}"))?;
-        window.hwnd = hwnd;
-        window.window_created = true;
-        Ok(window)
-    }
-}
-
-impl Drop for HiddenWindow {
-    fn drop(&mut self) {
-        if self.window_created {
-            self.window_created = false;
-            // SAFETY: the window was created by this thread and is not used after Drop.
-            unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            }
-        }
-        if self.class_registered {
-            self.class_registered = false;
-            // SAFETY: no windows of this class remain on this thread.
-            unsafe {
-                let _ = UnregisterClassW(PCWSTR(self.class_name.as_ptr()), Some(self.hinstance));
-            }
-        }
-    }
-}
-
 fn destroy_hicon(icon: &mut Option<HICON>) {
     if let Some(icon) = icon.take() {
         // SAFETY: the HICON was created by `make_hicon` and is owned here.
@@ -954,10 +850,6 @@ fn tip_units(text: &str) -> [u16; TIP_UNITS] {
         index += encoded.len();
     }
     tip
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// Straight-alpha RGBA → BGRA. Alpha and colour are copied verbatim: no

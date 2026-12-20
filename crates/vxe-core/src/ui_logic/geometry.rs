@@ -59,6 +59,7 @@ pub fn finite_or(value: f64, fallback: f64) -> f64 {
 /// `Option<f64>` 版本：`None`、`NaN`、`±Infinity` 都回落到 `fallback`
 /// （对应 TS 里 `Number.isFinite(device.card_ratio)` 对 `undefined` 为假）。
 #[inline]
+#[cfg(test)]
 pub fn finite_or_none(value: Option<f64>, fallback: f64) -> f64 {
     match value {
         Some(v) if v.is_finite() => v,

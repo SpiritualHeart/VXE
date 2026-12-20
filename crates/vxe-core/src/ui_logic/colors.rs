@@ -70,6 +70,7 @@ pub fn color_hex(key: Option<&str>, fallback: &str) -> String {
 }
 
 /// 与 TS 默认参数一致的便捷入口。
+#[cfg(test)]
 pub fn color_hex_or_accent(key: Option<&str>) -> String {
     color_hex(key, "var(--accent)")
 }

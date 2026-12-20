@@ -15,6 +15,7 @@ pub const OVERVIEW_HEIGHT: f64 = 424.0;
 pub const OVERVIEW_CARD_ASPECT: f64 = 2.0 / 3.0;
 
 /// 设备页行高：2 列一行铺满整页，3 列两行铺满整页。
+#[cfg(test)]
 pub fn devices_row_height(cols: usize) -> f64 {
     let rows = if cols == 3 { 2.0 } else { 1.0 };
     (DEVICES_AVAILABLE_H - PHOTO_GAP * (rows - 1.0)) / rows
@@ -129,6 +130,32 @@ pub fn overview_fit(count: f64) -> OverviewFit {
         PHOTO_GAP,
         OVERVIEW_CARD_ASPECT,
     )
+}
+
+/// 固定行列拟合：列数和行数不随区域重排，每张卡保持 `aspect`（宽/高），
+/// 网格按需在可用区域内居中（调用方负责居中）。
+pub fn fixed_grid_fit(
+    cols: usize,
+    rows: usize,
+    width: f64,
+    height: f64,
+    gap: f64,
+    aspect: f64,
+) -> OverviewFit {
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    let cell_w = ((width - gap * (cols as f64 - 1.0)) / cols as f64).max(1.0);
+    let cell_h = ((height - gap * (rows as f64 - 1.0)) / rows as f64).max(1.0);
+    let card_w = cell_w.min(cell_h * aspect).max(1.0);
+    let card_h = card_w / aspect;
+    OverviewFit {
+        cols,
+        rows,
+        card_width: card_w,
+        card_height: card_h,
+        grid_width: cols as f64 * card_w + gap * (cols as f64 - 1.0),
+        grid_height: rows as f64 * card_h + gap * (rows as f64 - 1.0),
+    }
 }
 
 #[cfg(test)]
@@ -333,5 +360,42 @@ mod tests {
         let narrow = overview_fit_layout(1.0, 10.0, 10.0, 40.0, OVERVIEW_CARD_ASPECT);
         assert_eq!((narrow.cols, narrow.rows), (1, 1));
         close(narrow.card_width, 6.666666666666666);
+    }
+
+    #[test]
+    fn fixed_grid_fit_keeps_columns_and_aspect() {
+        // Width-limited: 3 columns, height-limited cards keep 2/3 aspect.
+        let fit = fixed_grid_fit(3, 2, 816.0, 604.0, PHOTO_GAP, OVERVIEW_CARD_ASPECT);
+        assert_eq!((fit.cols, fit.rows), (3, 2));
+        close(fit.card_height, 295.0);
+        close(fit.card_width, 295.0 * OVERVIEW_CARD_ASPECT);
+        close(fit.grid_width, 3.0 * fit.card_width + 2.0 * PHOTO_GAP);
+        close(fit.grid_height, 604.0);
+        assert!(fit.grid_width <= 816.0);
+        assert!(fit.grid_height <= 604.0);
+
+        // Height-limited: 2 columns fill the width but keep the aspect.
+        let two = fixed_grid_fit(2, 1, 816.0, 604.0, PHOTO_GAP, OVERVIEW_CARD_ASPECT);
+        close(two.card_width, 401.0);
+        close(two.card_height, 401.0 / OVERVIEW_CARD_ASPECT);
+        assert!(two.grid_width <= 816.0);
+        assert!(two.grid_height <= 604.0);
+
+        // Extreme areas: aspect and columns never change, grid never overflows
+        // when the region is at least one pixel per cell.
+        for (w, h) in [(200.0, 900.0), (1600.0, 120.0), (500.0, 500.0)] {
+            let got = fixed_grid_fit(4, 2, w, h, 12.0, 185.0 / 112.0);
+            assert_eq!((got.cols, got.rows), (4, 2));
+            close(got.card_height, got.card_width / (185.0 / 112.0));
+            assert!(got.grid_width <= w + 1e-6, "{w}: {}", got.grid_width);
+            assert!(got.grid_height <= h + 1e-6, "{h}: {}", got.grid_height);
+        }
+
+        // Degenerate inputs clamp to a 1 px cell instead of NaN/zero.
+        let tiny = fixed_grid_fit(0, 0, f64::NAN, 0.0, PHOTO_GAP, OVERVIEW_CARD_ASPECT);
+        assert_eq!((tiny.cols, tiny.rows), (1, 1));
+        assert!(tiny.card_width.is_finite() && tiny.card_width >= 1.0);
+        assert!(tiny.card_height.is_finite() && tiny.card_height >= 1.0);
+        assert!(tiny.grid_width > 0.0 && tiny.grid_height > 0.0);
     }
 }

@@ -9,12 +9,14 @@
 //! 发 28B `01 F3 FF 18 02 20 24` + 零，回 31B 命令完成事件；10% 档位电量在载荷第 3 字节。
 
 use std::os::windows::ffi::OsStrExt;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Storage::FileSystem::{OPEN_EXISTING, ReadFile, WriteFile};
 use windows::core::GUID;
 
 use crate::hid::enum_interface_paths;
+use crate::util::ids_of;
 
 pub const PROFILE_ID: &str = "serial";
 pub const LINK: &str = "USB 串口";
@@ -52,18 +54,67 @@ pub struct SerialDevice {
 }
 
 /// 已知走 USB CDC 电量协议的设备（VID, PID, 显示名）。
-const KNOWN: &[(&str, &str, &str)] = &[
+pub const KNOWN: &[(&str, &str, &str)] = &[
     ("373B", "11CB", "艾泰克 ATK N9 Pro 耳机"),
     ("373B", "11CA", "艾泰克 ATK N9 Pro 耳机（有线）"),
     ("373B", "1204", "艾泰克 ATK N9 Ultra 耳机"),
     ("373B", "1203", "艾泰克 ATK N9 Ultra 耳机（有线）"),
-    ("1532", "052C", "雷蛇 Kraken V3 Pro 耳机"),
+    ("1532", "052C", "雷蛇 Razer Kraken V3 Pro 耳机"),
+    ("054C", "0E53", "索尼 Sony INZONE H9 / H7 耳机"),
 ];
+
+/// 设备库用：把 [`KNOWN`] 导出为具名通用通道型号（USB 串口电量）。
+pub fn named_models() -> Vec<vxe_core::library::NamedChannelModel> {
+    use vxe_core::library::{DeviceKind, NamedChannelModel};
+    KNOWN
+        .iter()
+        .map(|(vid, pid, label)| {
+            let (vendor, keywords) = match *vid {
+                "373B" => {
+                    let wired = label.ends_with("（有线）");
+                    let base = label
+                        .split('（')
+                        .next()
+                        .unwrap_or(label)
+                        .trim_start_matches("艾泰克 ATK ")
+                        .trim_end_matches(" 耳机");
+                    let keywords = if wired {
+                        format!("ATK {base} USB 串口 有线 耳机")
+                    } else {
+                        format!("ATK {base} USB 串口 耳机")
+                    };
+                    ("艾泰克 ATK", keywords)
+                }
+                "1532" => (
+                    "雷蛇 Razer",
+                    "Razer Kraken V3 Pro USB CDC HCI 串口 耳机".to_owned(),
+                ),
+                "054C" => ("索尼 Sony", "Sony INZONE H9 H7 USB 串口 耳机".to_owned()),
+                _ => ("其他", label.to_string()),
+            };
+            let display = if let Some(stem) = label.strip_suffix("（有线）") {
+                format!("{stem}（USB 串口 · 有线）")
+            } else {
+                format!("{label}（USB 串口）")
+            };
+            NamedChannelModel::new(
+                display,
+                vendor,
+                DeviceKind::Headset,
+                "USB",
+                vec![format!("{vid}:{pid}")],
+                keywords,
+                PROFILE_ID,
+            )
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SerialProtocol {
     Atk,
     Kraken,
+    InzoneH9,
 }
 
 impl SerialProtocol {
@@ -71,6 +122,7 @@ impl SerialProtocol {
         match (vid, pid) {
             ("1532", "052C") => Some(Self::Kraken),
             ("373B", "11CB" | "11CA" | "1204" | "1203") => Some(Self::Atk),
+            ("054C", "0E53") => Some(Self::InzoneH9),
             _ => None,
         }
     }
@@ -79,6 +131,7 @@ impl SerialProtocol {
         match self {
             Self::Atk => FRAME_LEN,
             Self::Kraken => KRAKEN_QUERY.len(),
+            Self::InzoneH9 => 12,
         }
     }
 
@@ -89,15 +142,6 @@ impl SerialProtocol {
 }
 
 /// 从设备接口路径里取 `vid_xxxx&pid_xxxx`（大小写不敏感）。
-fn ids_of(path: &str) -> Option<(String, String)> {
-    let lower = path.to_ascii_lowercase();
-    let vid_at = lower.find("vid_")? + 4;
-    let vid = lower.get(vid_at..vid_at + 4)?.to_ascii_uppercase();
-    let pid_at = lower.find("pid_")? + 4;
-    let pid = lower.get(pid_at..pid_at + 4)?.to_ascii_uppercase();
-    Some((vid, pid))
-}
-
 /// 应答 → (电量, 充电)。`data[1]` 低 7 位是百分比、bit7 是充电位。
 ///
 /// 长度不够或百分比越界都返回 `None`——串口会回噪声帧，不能当成有效读数。
@@ -178,6 +222,7 @@ unsafe extern "system" {
     fn SetCommTimeouts(hfile: HANDLE, lpcommtimeouts: *const CommTimeouts) -> i32;
     fn EscapeCommFunction(hfile: HANDLE, dwfunc: u32) -> i32;
     fn CloseHandle(hobject: HANDLE) -> i32;
+    fn PurgeComm(hfile: HANDLE, dwflags: u32) -> i32;
 }
 
 /// `EscapeCommFunction` 的 `SETDTR` 操作码。
@@ -209,8 +254,7 @@ fn timeouts() -> CommTimeouts {
     }
 }
 
-/// 打开一个串口设备接口并配好 9600 8N1；失败返回 `None`。
-fn open_serial(path: &str) -> Option<HANDLE> {
+fn open_serial_with(path: &str, dcb: Dcb, limits: CommTimeouts) -> Option<HANDLE> {
     let wide: Vec<u16> = std::ffi::OsStr::new(path)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -231,8 +275,6 @@ fn open_serial(path: &str) -> Option<HANDLE> {
     if handle.is_invalid() {
         return None;
     }
-    let dcb = dcb_9600_8n1();
-    let limits = timeouts();
     // SAFETY: `handle` 刚成功打开，`dcb` / `limits` 是完整的按值结构体指针。
     let configured =
         unsafe { SetCommState(handle, &dcb) != 0 && SetCommTimeouts(handle, &limits) != 0 };
@@ -244,8 +286,188 @@ fn open_serial(path: &str) -> Option<HANDLE> {
     Some(handle)
 }
 
+/// 打开一个串口设备接口并配好 9600 8N1；失败返回 `None`。
+fn open_serial(path: &str) -> Option<HANDLE> {
+    open_serial_with(path, dcb_9600_8n1(), timeouts())
+}
+
+// ---- Sony INZONE H9 / H7 第一代接收器（054C:0E53，串口 HCI 事件） ----
+
+fn dcb_inzone(baud: u32) -> Dcb {
+    Dcb {
+        dcblength: std::mem::size_of::<Dcb>() as u32,
+        baudrate: baud,
+        // fBinary + fDtrControl=ENABLE(bit4) + fRtsControl=ENABLE(bits12..13)
+        fflags: 0x1 | 0x10 | 0x1000,
+        bytesize: 8,
+        parity: 0,
+        stopbits: 0,
+        ..Default::default()
+    }
+}
+
+fn timeouts_inzone() -> CommTimeouts {
+    CommTimeouts {
+        read_interval_timeout: 5,
+        read_total_timeout_multiplier: 0,
+        read_total_timeout_constant: 50,
+        write_total_timeout_multiplier: 0,
+        write_total_timeout_constant: 250,
+    }
+}
+
+fn inzone_request(cmd: u8, id: u8, transaction: u8) -> [u8; 12] {
+    let mut frame = [0x01, 0x00, 0xFC, 0x08, 0x96, 0xC3, cmd, id, 0x01, transaction, 0x00, 0x00];
+    frame[11] = frame[4..=10]
+        .iter()
+        .fold(0u8, |acc, &byte| acc.wrapping_add(byte));
+    frame
+}
+
+fn inzone_find_event<'a>(
+    stream: &'a [u8],
+    event_type: u8,
+    id: u8,
+    length: usize,
+    transaction: u8,
+) -> Option<&'a [u8]> {
+    if length < 12 || stream.len() < length {
+        return None;
+    }
+    for p in stream.windows(length) {
+        if p[0] != 0x04
+            || p[1] != 0xFF
+            || p[2] != (length as u8).wrapping_sub(3)
+            || p[3] != 0
+            || p[4] != 0x96
+            || p[5] != 0xC3
+            || p[6] != event_type
+            || p[7] != id
+        {
+            continue;
+        }
+        let transaction_ok = (p[8] == 0x10 && p[10] == 0 && (p[9] == 1 || p[9] == transaction))
+            || (id == 4 && p[8] == 0xA0);
+        if !transaction_ok || (id != 2 && p[11] > 1) || (id == 4 && p[12] > 100) {
+            continue;
+        }
+        let sum = p[4..length - 1]
+            .iter()
+            .fold(0u8, |acc, &byte| acc.wrapping_add(byte));
+        if sum == p[length - 1] {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn inzone_write(handle: HANDLE, frame: &[u8]) -> bool {
+    let mut written = 0u32;
+    // SAFETY: `handle` 是有效串口句柄，`frame` 是完整可读缓冲。
+    let ok = unsafe { WriteFile(handle, Some(frame), Some(&mut written), None) };
+    ok.is_ok() && written as usize == frame.len()
+}
+
+fn inzone_read_chunk(handle: HANDLE, stream: &mut Vec<u8>) -> bool {
+    let mut buffer = [0u8; 128];
+    let mut got = 0u32;
+    // SAFETY: `handle` 是有效串口句柄，`buffer` 是 128 字节可写缓冲。
+    let ok = unsafe { ReadFile(handle, Some(&mut buffer), Some(&mut got), None) };
+    if ok.is_err() {
+        return false;
+    }
+    if got > 0 {
+        stream.extend_from_slice(&buffer[..got as usize]);
+        if stream.len() > 256 {
+            let keep = stream.len() - 17;
+            stream.drain(..keep);
+        }
+    }
+    true
+}
+
+fn inzone_link(handle: HANDLE) -> Option<bool> {
+    let request = inzone_request(0x21, 1, 1);
+    if !inzone_write(handle, &request) {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(600);
+    let mut stream = Vec::new();
+    while Instant::now() < deadline {
+        if !inzone_read_chunk(handle, &mut stream) {
+            return None;
+        }
+        if let Some(p) = inzone_find_event(&stream, 0x12, 1, 13, 1) {
+            return Some(p[11] == 1);
+        }
+    }
+    None
+}
+
+fn inzone_status(handle: HANDLE) {
+    let request = inzone_request(0x41, 2, 1);
+    if !inzone_write(handle, &request) {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(600);
+    let mut stream = Vec::new();
+    while Instant::now() < deadline {
+        if !inzone_read_chunk(handle, &mut stream) {
+            return;
+        }
+        if inzone_find_event(&stream, 0x14, 2, 18, 1).is_some() {
+            return;
+        }
+    }
+}
+
+fn inzone_battery(handle: HANDLE, transaction: u8) -> Option<(u8, bool)> {
+    let request = inzone_request(0x41, 4, transaction);
+    if !inzone_write(handle, &request) {
+        return None;
+    }
+    let deadline = Instant::now() + Duration::from_millis(600);
+    let mut stream = Vec::new();
+    while Instant::now() < deadline {
+        if !inzone_read_chunk(handle, &mut stream) {
+            return None;
+        }
+        if let Some(p) = inzone_find_event(&stream, 0x14, 4, 14, transaction) {
+            return Some((p[12], p[11] == 1));
+        }
+    }
+    None
+}
+
+fn query_inzone(path: &str) -> Option<(u8, bool)> {
+    for baud in [115_200u32, 460_800] {
+        let Some(handle) = open_serial_with(path, dcb_inzone(baud), timeouts_inzone()) else {
+            continue;
+        };
+        // SAFETY: `handle` 有效；清除收/发缓冲是文档化 kernel32 操作。
+        let _ = unsafe { PurgeComm(handle, 0x0008 | 0x0004) };
+        std::thread::sleep(Duration::from_millis(250));
+        let link = inzone_link(handle);
+        let responded = link.is_some();
+        let mut reading = None;
+        if link == Some(true) {
+            inzone_status(handle);
+            reading = inzone_battery(handle, 1).or_else(|| inzone_battery(handle, 2));
+        }
+        // SAFETY: `handle` 有效且只在这里关闭一次。
+        unsafe { CloseHandle(handle) };
+        if reading.is_some() || responded {
+            return reading;
+        }
+    }
+    None
+}
+
 /// 发查询帧、读一帧；`None` 表示没读到或帧不合法。
 fn query(path: &str, protocol: SerialProtocol) -> Option<(u8, bool)> {
+    if protocol == SerialProtocol::InzoneH9 {
+        return query_inzone(path);
+    }
     let handle = open_serial(path)?;
     if protocol.needs_dtr() {
         // SAFETY: `handle` 已成功打开；`SET_DTR` 是文档化的 kernel32 操作码。
@@ -260,6 +482,8 @@ fn query(path: &str, protocol: SerialProtocol) -> Option<(u8, bool)> {
     match protocol {
         SerialProtocol::Atk => frame[..QUERY_BATTERY.len()].copy_from_slice(&QUERY_BATTERY),
         SerialProtocol::Kraken => frame.copy_from_slice(&KRAKEN_QUERY),
+        // InzoneH9 已在函数开头提前返回。
+        _ => return None,
     }
 
     let mut written = 0u32;
@@ -285,6 +509,7 @@ fn query(path: &str, protocol: SerialProtocol) -> Option<(u8, bool)> {
     match protocol {
         SerialProtocol::Atk => parse_level(reply),
         SerialProtocol::Kraken => parse_kraken_reply(reply),
+        _ => None,
     }
 }
 
@@ -314,12 +539,91 @@ pub fn read_all() -> Vec<SerialDevice> {
     out
 }
 
+/// 诊断用：只检查目标 COM 接口路径并按已知协议查询它，不发往其他串口。
+pub fn diagnose_target(addr: &str) -> crate::diag::TargetProbe {
+    use crate::diag::TargetProbe;
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return TargetProbe::offline("配置缺少串口设备路径（instance）");
+    }
+    let present = enum_interface_paths(&COMPORT_INTERFACE_GUID)
+        .into_iter()
+        .any(|path| path.eq_ignore_ascii_case(trimmed));
+    if !present {
+        return TargetProbe::offline(
+            "当前未枚举到配置的 COM 接口路径（设备离线/换口/实例变化；保守不测其他串口）",
+        );
+    }
+    let Some((vid, pid)) = ids_of(trimmed) else {
+        return TargetProbe::present(
+            Err("串口接口路径无法解析 VID/PID（非 USB CDC 电量串口）".to_string()),
+            "COM 接口在场，但无法识别设备协议",
+        );
+    };
+    let Some((_, _, label)) = KNOWN.iter().find(|(v, p, _)| *v == vid && *p == pid) else {
+        return TargetProbe::present(
+            Err(format!("{vid}:{pid} 不在 USB 串口已知设备表")),
+            "COM 接口在场，但不在已支持的串口电量通道",
+        );
+    };
+    let Some(protocol) = SerialProtocol::for_ids(&vid, &pid) else {
+        return TargetProbe::present(
+            Err(format!("{vid}:{pid} 无对应的串口查询协议")),
+            "COM 接口在场，但协议未实现",
+        );
+    };
+    match query(trimmed, protocol) {
+        Some((level, charging)) => TargetProbe::present(
+            Ok(Some((level, charging))),
+            format!(
+                "USB 串口 API 查询成功：{label}（{vid}:{pid}）电量 {level}%，充电={}",
+                if charging { "是" } else { "否" }
+            ),
+        ),
+        None => TargetProbe::present(
+            Err("串口 API query 返回 None（打开/配置串口、写入查询帧、读取回包或解析失败之一；系统通道不记录原始收发帧）".to_string()),
+            format!("COM 接口在场（{label}），但本次查询失败"),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        KRAKEN_EVENT_PREFIX, KRAKEN_QUERY, PROFILE_ID, SerialProtocol, ids_of, parse_kraken_reply,
-        parse_level,
+        KRAKEN_EVENT_PREFIX, KRAKEN_QUERY, PROFILE_ID, SerialProtocol, inzone_find_event,
+        inzone_request, parse_kraken_reply, parse_level,
     };
+    use crate::util::ids_of;
+
+    #[test]
+    fn inzone_serial_frames_and_events() {
+        assert_eq!(SerialProtocol::for_ids("054C", "0E53"), Some(SerialProtocol::InzoneH9));
+        let request = inzone_request(0x41, 4, 1);
+        assert_eq!(&request[..10], &[1, 0, 0xFC, 8, 0x96, 0xC3, 0x41, 4, 1, 1]);
+        let sum = request[4..=10].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        assert_eq!(request[11], sum);
+
+        // 链接事件：04 FF 0A 00 96 C3 12 01 10 01 00 01 sum → connected = 1
+        let mut link = vec![0x04, 0xFF, 0x0A, 0x00, 0x96, 0xC3, 0x12, 0x01, 0x10, 0x01, 0x00, 0x01, 0];
+        link[12] = link[4..=11].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        let p = inzone_find_event(&link, 0x12, 1, 13, 1).expect("link frame");
+        assert_eq!(p[11], 1);
+        link[12] ^= 1;
+        assert!(inzone_find_event(&link, 0x12, 1, 13, 1).is_none());
+
+        // 电量事件：04 FF 0B 00 96 C3 14 04 10 01 00 01 5A sum → 90% charging
+        let mut battery = vec![0x04, 0xFF, 0x0B, 0x00, 0x96, 0xC3, 0x14, 0x04, 0x10, 0x01, 0x00, 0x01, 90, 0];
+        battery[13] = battery[4..=12].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        let p = inzone_find_event(&battery, 0x14, 4, 14, 1).expect("battery frame");
+        assert_eq!((p[12], p[11]), (90, 1));
+        let mut prefixed = vec![0xFF, 0x01];
+        prefixed.extend_from_slice(&battery);
+        assert!(inzone_find_event(&prefixed, 0x14, 4, 14, 1).is_some());
+        battery[12] = 101;
+        // 重新计算校验，仍因电量越界被拒
+        battery[13] = battery[4..=12].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        assert!(inzone_find_event(&battery, 0x14, 4, 14, 1).is_none());
+    }
 
     #[test]
     fn profile_id_matches_the_core_constant_contract() {

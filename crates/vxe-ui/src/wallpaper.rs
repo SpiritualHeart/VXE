@@ -174,23 +174,6 @@ pub fn render_wallpaper_from_scene(
     canvas
 }
 
-pub(crate) fn paint_contained_wallpaper(
-    canvas: &mut RgbaImage,
-    source: &RgbaImage,
-    params: WallpaperParams,
-) {
-    let (w, h) = (canvas.width() as f32, canvas.height() as f32);
-    let (iw, ih) = (source.width() as f32, source.height() as f32);
-    if iw == 0.0 || ih == 0.0 {
-        return;
-    }
-    let factor = (w / iw).min(h / ih) * params.ratio;
-    let (fw, fh) = (iw * factor, ih * factor);
-    let left = (w - fw) * 0.5 + (params.dx / 100.0) * w;
-    let top = (h - fh) * 0.5 + (params.dy / 100.0) * h;
-    paint_wallpaper(canvas, source, (fw, fh, left, top), true);
-}
-
 fn paint_wallpaper(
     canvas: &mut RgbaImage,
     source: &RgbaImage,

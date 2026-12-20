@@ -1,6 +1,8 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -68,6 +70,99 @@ fn pick_profile<'a>(
     })
 }
 
+/// 共用 VID:PID 的候选型号是否落到不同的读写协议上。
+///
+/// 协议等价（如 0C45:FEFE 的 eweadn-x87 与 sonix-keyboard）不算冲突，
+/// 仍可自动选第一个；真正不同的协议必须由用户显式挑型号。
+fn protocol_conflict(
+    candidates: &[&models::Model],
+    table: &HashMap<String, profiles::Profile>,
+) -> bool {
+    if candidates.len() < 2 {
+        return false;
+    }
+    let mut resolved = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let Some(profile) = table.get(&candidate.profile) else {
+            return true;
+        };
+        resolved.push(profile);
+    }
+    resolved
+        .windows(2)
+        .any(|pair| !profiles::same_wire_protocol(pair[0], pair[1]))
+}
+
+fn wgi_matches(pads: &[crate::wgi::PadDevice], vid: &str, pid: &str) -> bool {
+    let vid = vid.trim().to_uppercase();
+    let pid = pid.trim().to_uppercase();
+    !vid.is_empty()
+        && !pid.is_empty()
+        && pads.iter().any(|pad| {
+            format!("{:04X}", pad.vendor_id) == vid && format!("{:04X}", pad.product_id) == pid
+        })
+}
+
+/// 产品串乱码/不可读时回退到通用名；有可读厂商名时用「厂商 设备」。
+pub fn clean_device_label(text: &str, fallback: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || is_garbled(trimmed) {
+        return fallback.to_string();
+    }
+    trimmed.to_string()
+}
+
+fn is_garbled(text: &str) -> bool {
+    text.contains('\u{FFFD}')
+        || text.contains("锟斤拷")
+        || text.chars().any(|ch| {
+            (ch.is_control() && !ch.is_whitespace())
+                || ('\u{E000}'..='\u{F8FF}').contains(&ch)
+        })
+}
+
+fn device_fallback_label(manufacturer: &str, link: &str) -> String {
+    if link == "蓝牙" {
+        "蓝牙设备".to_string()
+    } else {
+        let manufacturer = clean_device_label(manufacturer, "");
+        if manufacturer.is_empty() {
+            "未知设备".to_string()
+        } else {
+            format!("{manufacturer} 设备")
+        }
+    }
+}
+
+fn bt_channel_priority(profile: &str) -> u8 {
+    match profile {
+        "rfcomm" => 4,
+        "gatt" => 3,
+        "bleadv" => 2,
+        "bt-audio" => 1,
+        _ => 5,
+    }
+}
+
+fn merge_channel_rows(out: &mut Vec<DiscoveredDevice>, rows: Vec<DiscoveredDevice>) {
+    for row in rows {
+        let addr = row.bt_addr.trim().to_lowercase();
+        if !addr.is_empty()
+            && let Some(index) = out
+                .iter()
+                .position(|existing| existing.bt_addr.trim().to_lowercase() == addr)
+        {
+            if bt_channel_priority(&row.profile) > bt_channel_priority(&out[index].profile) {
+                let color = out[index].color.clone();
+                out[index] = row;
+                out[index].color = color;
+            }
+            continue;
+        }
+        out.push(row);
+    }
+}
+
 fn picked_label(pick: &ProfilePick<'_>, device: &hid::HidDevice) -> String {
     if pick.ambiguous {
         let link = if device.is_bluetooth {
@@ -83,7 +178,10 @@ fn picked_label(pick: &ProfilePick<'_>, device: &hid::HidDevice) -> String {
     } else if device.product.is_empty() {
         format!("{}:{}", device.vid, device.pid)
     } else {
-        device.product.clone()
+        clean_device_label(
+            &device.product,
+            &device_fallback_label(&device.manufacturer, ""),
+        )
     }
 }
 
@@ -189,6 +287,9 @@ pub struct DiscoveredDevice {
     pub model_label: String,
     /// 该 VID/PID 下的型号候选（添加窗下拉）。
     pub model_candidates: Vec<models::ModelChoice>,
+    /// 共用 VID:PID 的候选型号是否对应不同的读写协议；false 时选第一个也安全。
+    #[serde(default)]
+    pub shared_conflict: bool,
     /// 接收器/设备实例键。
     pub instance: String,
     pub hit: bool,
@@ -219,15 +320,17 @@ static MODEL_CODE_CACHE: LazyLock<ModelCodeCache> = LazyLock::new(|| Mutex::new(
 
 fn model_code_for(vid: &str, pid: &str, instance: &str) -> Option<u16> {
     let key = (vid.to_uppercase(), pid.to_uppercase(), instance.to_string());
-    if let Ok(cache) = MODEL_CODE_CACHE.lock()
-        && let Some((code, at)) = cache.get(&key)
-    {
-        let ttl = if code.is_some() {
-            Duration::from_secs(300)
-        } else {
-            Duration::from_secs(10)
-        };
-        if at.elapsed() < ttl {
+    if let Ok(mut cache) = MODEL_CODE_CACHE.lock() {
+        // Drop expired entries on every lookup so the cache stays bounded.
+        cache.retain(|_, (code, at)| {
+            let ttl = if code.is_some() {
+                Duration::from_secs(300)
+            } else {
+                Duration::from_secs(10)
+            };
+            at.elapsed() < ttl
+        });
+        if let Some((code, _)) = cache.get(&key) {
             return *code;
         }
     }
@@ -239,16 +342,22 @@ fn model_code_for(vid: &str, pid: &str, instance: &str) -> Option<u16> {
 }
 
 /// 扫描阶段日志：写在 exe 同级 `scan.log`，与便携目录保持一致。
+/// 超过上限先清空，只保留最近一段扫描记录。
 fn scan_log(line: &str) {
     use std::io::Write as _;
+    const SCAN_LOG_MAX_BYTES: u64 = 256 * 1024;
     let dir = config::program_dir();
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
+    let path = dir.join("scan.log");
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > SCAN_LOG_MAX_BYTES) {
+        let _ = std::fs::write(&path, b"");
+    }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(dir.join("scan.log"))
+        .open(&path)
     {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -258,15 +367,33 @@ fn scan_log(line: &str) {
     }
 }
 
-/// 在独立线程里跑一个可能阻塞的系统枚举；超时返回默认值，绝不让扫描无限等。
+thread_local! {
+    /// Cancellation flag of the enclosing `timed()` task (scoped to its thread).
+    static SCAN_CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// True once the enclosing `timed()` budget ran out (thread-local; false outside).
+pub(crate) fn scan_should_abort() -> bool {
+    SCAN_CANCEL.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    })
+}
+
+/// 在独立线程里跑一个可能阻塞的系统枚举；超时返回默认值并通知任务取消，
+/// 绝不让扫描无限等。
 fn timed<T: Default + Send + 'static>(
     label: &str,
     timeout: Duration,
     task: impl FnOnce() -> T + Send + 'static,
 ) -> T {
     let start = Instant::now();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = Arc::clone(&cancel);
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
+        SCAN_CANCEL.with(|slot| *slot.borrow_mut() = Some(worker_cancel));
         let _ = tx.send(task());
     });
     match rx.recv_timeout(timeout) {
@@ -275,6 +402,7 @@ fn timed<T: Default + Send + 'static>(
             value
         }
         Err(_) => {
+            cancel.store(true, Ordering::Relaxed);
             scan_log(&format!(
                 "{label}: timeout after {} ms",
                 timeout.as_millis()
@@ -331,13 +459,6 @@ fn load_scan_tables(
     (table, model_table)
 }
 
-pub fn scan(dirs: &[PathBuf], known: &[DeviceSpec]) -> Vec<DiscoveredDevice> {
-    clear_negative_model_codes();
-    let scan_start = Instant::now();
-    let (table, model_table) = load_scan_tables(dirs);
-    scan_with_tables(&table, &model_table, known, scan_start)
-}
-
 fn scan_with_tables(
     table: &HashMap<String, profiles::Profile>,
     model_table: &HashMap<String, models::Model>,
@@ -348,7 +469,7 @@ fn scan_with_tables(
     let mut used = HashSet::new();
     // 扫描只列设备：HID/蓝牙/手柄并行枚举，各自套硬超时；驱动卡住时宁可少列几台，
     // 也不能让添加窗一直停在「正在扫描」。耗时写 exe 同级 scan.log。
-    let (hid_devices, bt_devices, xinput_devices) = std::thread::scope(|scope| {
+    let (hid_devices, bt_devices, xinput_devices, wgi_devices) = std::thread::scope(|scope| {
         let hid = scope.spawn(|| {
             timed("hid", Duration::from_secs(5), || {
                 hid::list_hid_detailed(true)
@@ -356,10 +477,12 @@ fn scan_with_tables(
         });
         let bt = scope.spawn(|| timed("bt", Duration::from_secs(2), bt::read_all));
         let xinput = scope.spawn(|| timed("xinput", Duration::from_secs(1), xinput::read_all));
+        let wgi = scope.spawn(|| timed("wgi", Duration::from_secs(1), crate::wgi::read_all));
         (
             hid.join().unwrap_or_default(),
             bt.join().unwrap_or_default(),
             xinput.join().unwrap_or_default(),
+            wgi.join().unwrap_or_default(),
         )
     });
     for device in &hid_devices {
@@ -374,6 +497,9 @@ fn scan_with_tables(
     // expose (mouse/keyboard/battery); read-only fallback so BT collections appear.
     for (index, device) in hid_devices.into_iter().enumerate() {
         if device.vid.is_empty() || device.pid.is_empty() {
+            continue;
+        }
+        if device.is_bluetooth && wgi_matches(&wgi_devices, &device.vid, &device.pid) {
             continue;
         }
         if !is_hid_candidate(&device, table) {
@@ -397,6 +523,14 @@ fn scan_with_tables(
         let Some(pick) = pick_profile(&device, table) else {
             continue;
         };
+        if wgi_matches(&wgi_devices, &device.vid, &device.pid)
+            && ((device.usage_page == 0x0001 && device.usage == 0x0005) || {
+                let label = pick.profile.label.to_lowercase();
+                label.contains("手柄") || label.contains("gamepad") || label.contains("controller")
+            })
+        {
+            continue;
+        }
         let pick_ms = pick_start.elapsed().as_millis();
         if pick_ms > 250 {
             scan_log(&format!(
@@ -414,6 +548,7 @@ fn scan_with_tables(
             model_table,
         );
         let auto_model = model_pick.selected;
+        let shared_conflict = protocol_conflict(&model_pick.candidates, table);
         let auto_model_id = auto_model.map(|model| model.id.clone()).unwrap_or_default();
         // 已配置设备：按实例优先复用；实例路径变化时回退 VID:PID + 型号/协议。
         let known_spec = if device.is_bluetooth {
@@ -444,6 +579,10 @@ fn scan_with_tables(
         } else {
             picked_label(&pick, &device)
         };
+        let detected_label = clean_device_label(
+            &detected_label,
+            &device_fallback_label(&device.manufacturer, link),
+        );
         let prefer_known = known_label_wins(
             known_spec,
             &detected_label,
@@ -539,6 +678,7 @@ fn scan_with_tables(
                 .iter()
                 .map(|model| models::choice(model))
                 .collect(),
+            shared_conflict,
             instance: device.instance.clone(),
             hit: true,
             level: None,
@@ -551,12 +691,18 @@ fn scan_with_tables(
         if !used.insert(key) {
             continue;
         }
+        if wgi_matches(&wgi_devices, &device.vid, &device.pid)
+            || out.iter().any(|row| {
+                row.link == "蓝牙"
+                    && !row.vid.is_empty()
+                    && row.vid.eq_ignore_ascii_case(&device.vid)
+                    && row.pid.eq_ignore_ascii_case(&device.pid)
+            })
+        {
+            continue;
+        }
         let id = unique_id(&format!("bt{}", device.addr.to_lowercase()), &mut used);
-        let label = if device.label.is_empty() {
-            "蓝牙设备".to_string()
-        } else {
-            device.label.clone()
-        };
+        let label = clean_device_label(&device.label, "蓝牙设备");
         let icon = bt_icon(&label);
         out.push(DiscoveredDevice {
             id,
@@ -573,6 +719,7 @@ fn scan_with_tables(
             model: String::new(),
             model_label: String::new(),
             model_candidates: Vec::new(),
+            shared_conflict: false,
             instance: String::new(),
             hit: true,
             level: Some(device.level),
@@ -583,6 +730,9 @@ fn scan_with_tables(
     for (index, device) in xinput_devices.into_iter().enumerate() {
         let key = format!("xinput:{}", device.index);
         if !used.insert(key) {
+            continue;
+        }
+        if wgi_devices.iter().any(|pad| pad.index == device.index) {
             continue;
         }
         out.push(DiscoveredDevice {
@@ -600,6 +750,7 @@ fn scan_with_tables(
             model: String::new(),
             model_label: String::new(),
             model_candidates: Vec::new(),
+            shared_conflict: false,
             instance: String::new(),
             hit: true,
             level: Some(device.level),
@@ -607,9 +758,29 @@ fn scan_with_tables(
         });
     }
 
-    // 非 HID 通道（手柄 / 串口 / HID 电池 / GATT / BLE 广播 / HID++）
+    // 非 HID 通道（手柄 / 串口 / HID 电池 / 标准 HID / GATT / BLE 广播 / HID++）
     // 不走 profile 表，单独枚举后并进同一份结果，添加窗不用区分来源。
-    out.extend(scan_channels());
+    // 厂商协议已认领的 HID 实例优先，标准 HID 通道不再重复列出。
+    let claimed: HashSet<String> = out
+        .iter()
+        .filter(|row| !row.vid.is_empty() && !row.pid.is_empty() && !row.instance.is_empty())
+        .map(|row| {
+            format!(
+                "{}:{}:{}",
+                row.vid.to_ascii_lowercase(),
+                row.pid.to_ascii_lowercase(),
+                row.instance.to_ascii_lowercase()
+            )
+        })
+        .collect();
+    {
+        let wgi_for_channels = wgi_devices.clone();
+        let claimed_for_channels = claimed.clone();
+        let channels = timed("channels", Duration::from_secs(5), move || {
+            scan_channels(&wgi_for_channels, &claimed_for_channels)
+        });
+        merge_channel_rows(&mut out, channels);
+    }
 
     out.sort_by(|a, b| {
         b.hit
@@ -622,11 +793,6 @@ fn scan_with_tables(
         out.len()
     ));
     out
-}
-
-pub fn profile_choices(dirs: &[PathBuf]) -> Vec<ProfileChoice> {
-    let (table, _errors) = profiles::load(dirs);
-    profile_choices_from_table(&table)
 }
 
 fn profile_choices_from_table(table: &HashMap<String, profiles::Profile>) -> Vec<ProfileChoice> {
@@ -647,13 +813,6 @@ fn profile_choices_from_table(table: &HashMap<String, profiles::Profile>) -> Vec
     choices
 }
 
-/// 全部型号（设置/添加窗的“更改型号”完整列表）。
-pub fn model_choices(dirs: &[PathBuf]) -> Vec<models::ModelChoice> {
-    let (profiles, _errors) = profiles::load(dirs);
-    let table = models::load(&profiles);
-    model_choices_from_table(&table)
-}
-
 fn model_choices_from_table(table: &HashMap<String, models::Model>) -> Vec<models::ModelChoice> {
     let mut items: Vec<models::ModelChoice> = table.values().map(models::choice).collect();
     items.sort_by(|a, b| a.vendor.cmp(&b.vendor).then_with(|| a.label.cmp(&b.label)));
@@ -671,6 +830,22 @@ pub struct UnknownHid {
     pub usage_page: u16,
     pub usage: u16,
     pub product: String,
+    #[serde(skip)]
+    pub in_len: u16,
+    #[serde(skip)]
+    pub out_len: u16,
+    #[serde(skip)]
+    pub feat_len: u16,
+}
+
+impl UnknownHid {
+    fn caps(&self) -> hid::ReportCaps {
+        hid::ReportCaps {
+            in_len: self.in_len,
+            out_len: self.out_len,
+            feat_len: self.feat_len,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -683,26 +858,34 @@ pub struct ProbeResult {
     pub text: String,
 }
 
-pub fn scan_unknown(dirs: &[PathBuf]) -> Vec<UnknownHid> {
-    let (table, _errors) = profiles::load(dirs);
-    scan_unknown_with_table(&table)
-}
-
 fn scan_unknown_with_table(table: &HashMap<String, profiles::Profile>) -> Vec<UnknownHid> {
     // Detailed enumeration may silently skip interfaces; keep the independent basic fallback.
     let devices = timed("unknown-hid", Duration::from_secs(5), || {
-        hid::list_hid_basic(true)
+        hid::list_hid_basic_with_caps(true)
     });
-    unknown_from_devices(&devices, table)
+    unknown_from_caps(&devices, table)
 }
 
+#[cfg(test)]
 fn unknown_from_devices(
     devices: &[hid::HidDevice],
     table: &HashMap<String, profiles::Profile>,
 ) -> Vec<UnknownHid> {
+    let with_caps: Vec<(hid::HidDevice, hid::ReportCaps)> = devices
+        .iter()
+        .cloned()
+        .map(|device| (device, hid::ReportCaps::default()))
+        .collect();
+    unknown_from_caps(&with_caps, table)
+}
+
+fn unknown_from_caps(
+    devices: &[(hid::HidDevice, hid::ReportCaps)],
+    table: &HashMap<String, profiles::Profile>,
+) -> Vec<UnknownHid> {
     let mut out = Vec::new();
     let mut used = HashSet::new();
-    for device in devices {
+    for (device, caps) in devices {
         if device.vid.is_empty() || device.pid.is_empty() || device.usage_page < 0xFF00 {
             continue;
         }
@@ -723,6 +906,9 @@ fn unknown_from_devices(
             usage_page: device.usage_page,
             usage: device.usage,
             product: device.product.clone(),
+            in_len: caps.in_len,
+            out_len: caps.out_len,
+            feat_len: caps.feat_len,
         });
     }
     out
@@ -745,8 +931,226 @@ fn profile_json(profile: &profiles::Profile) -> Value {
     value
 }
 
-/// 对未知接口轮试全部协议模板；命中（两次读数接近）即生成协议 JSON 落盘。
-pub fn probe_unknown(dirs: &[PathBuf], unknown: &UnknownHid) -> Result<ProbeResult, String> {
+/// 自动探测生成的协议 id：带 pid/usage 避免不同未知接口互相覆盖。
+pub fn auto_profile_id(vid: &str, pid: &str, usage_page: u16, usage: u16) -> String {
+    format!(
+        "auto-{}-{}-{usage_page:04x}-{usage:04x}",
+        vid.to_lowercase(),
+        pid.to_lowercase()
+    )
+}
+
+/// 完整请求签名：transport + payload + report_id + out/in_len + transform + checksum + steps。
+fn request_signature(profile: &profiles::Profile) -> String {
+    let request = &profile.request;
+    serde_json::to_string(&(
+        &request.transport,
+        &request.payload,
+        request.out_len,
+        request.in_len,
+        request.report_id,
+        &request.transform,
+        &request.checksum,
+        &request.steps,
+    ))
+    .unwrap_or_default()
+}
+
+/// 模板能否装进该接口声明的报告长度；null 长度表示沿用接口长度，不能误杀。
+pub fn template_fits_caps(profile: &profiles::Profile, caps: hid::ReportCaps) -> bool {
+    if caps.in_len == 0 && caps.out_len == 0 && caps.feat_len == 0 {
+        return true;
+    }
+    let request = &profile.request;
+    if let Some(steps) = &request.steps {
+        for step in steps {
+            match step.action {
+                profiles::StepAction::Write => {
+                    let len = step.payload.len();
+                    if caps.out_len == 0 || len > usize::from(caps.out_len) {
+                        return false;
+                    }
+                }
+                profiles::StepAction::Read => {
+                    let need = step
+                        .in_len
+                        .map(usize::from)
+                        .unwrap_or(usize::from(caps.in_len));
+                    if caps.in_len == 0 || need > usize::from(caps.in_len) {
+                        return false;
+                    }
+                }
+                profiles::StepAction::SetFeature => {
+                    let len = step.payload.len().max(1);
+                    if caps.feat_len == 0 || len > usize::from(caps.feat_len) {
+                        return false;
+                    }
+                }
+                profiles::StepAction::GetFeature => {
+                    let need = step
+                        .in_len
+                        .map(usize::from)
+                        .unwrap_or(usize::from(caps.feat_len));
+                    if caps.feat_len == 0 || need > usize::from(caps.feat_len) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    match request.transport {
+        profiles::Transport::WriteRead => {
+            if caps.out_len == 0 || caps.in_len == 0 {
+                return false;
+            }
+            let out = request.out_len.unwrap_or(caps.out_len);
+            let inn = request.in_len.unwrap_or(caps.in_len);
+            out > 0
+                && inn > 0
+                && out <= caps.out_len
+                && inn <= caps.in_len
+                && request.payload.len() <= usize::from(out)
+        }
+        profiles::Transport::FeatureRead => {
+            caps.feat_len > 0
+                && request
+                    .in_len
+                    .is_none_or(|len| len > 0 && len <= caps.feat_len)
+        }
+        profiles::Transport::FeatureWriteRead => {
+            if caps.feat_len == 0 {
+                return false;
+            }
+            let out = request.out_len.unwrap_or(caps.feat_len);
+            let inn = request.in_len.unwrap_or(caps.feat_len);
+            out > 0
+                && inn > 0
+                && out <= caps.feat_len
+                && inn <= caps.feat_len
+                && request.payload.len() <= usize::from(out)
+        }
+        profiles::Transport::Passive => {
+            caps.in_len > 0
+                && request
+                    .in_len
+                    .is_none_or(|len| len > 0 && len <= caps.in_len)
+        }
+    }
+}
+
+/// 把模板按完整请求签名分组；组内保留各自不同的回包解析器。
+fn dedupe_request_groups<'a>(
+    templates: &[&'a profiles::Profile],
+) -> Vec<Vec<&'a profiles::Profile>> {
+    let mut groups: Vec<(String, Vec<&'a profiles::Profile>)> = Vec::new();
+    for template in templates {
+        let key = request_signature(template);
+        match groups.iter_mut().find(|(existing, _)| existing == &key) {
+            Some((_, items)) => items.push(*template),
+            None => groups.push((key, vec![*template])),
+        }
+    }
+    groups.into_iter().map(|(_, items)| items).collect()
+}
+
+/// 探测命中时 0 只在「协议自带回包校验且显式允许 0」时算有效电量。
+fn probe_accepts_level(profile: &profiles::Profile, level: u8) -> bool {
+    if level != 0 {
+        return true;
+    }
+    let response = &profile.response;
+    let has_validation = !response.markers.is_empty()
+        || !response.any_markers.is_empty()
+        || response.status.offset.is_some()
+        || response.checksum.is_some();
+    response.level.min == 0 && has_validation
+}
+
+fn cancelled_probe() -> Result<ProbeResult, String> {
+    Ok(ProbeResult {
+        ok: false,
+        template_id: String::new(),
+        level: None,
+        charging: false,
+        profile_id: String::new(),
+        text: "已取消自动探测".to_string(),
+    })
+}
+
+fn probe_profile_for(
+    template: &profiles::Profile,
+    unknown: &UnknownHid,
+    run: bool,
+) -> profiles::Profile {
+    let mut probe = template.clone();
+    if !run {
+        probe.id = auto_profile_id(&unknown.vid, &unknown.pid, unknown.usage_page, unknown.usage);
+        probe.label = format!("未知设备 {}:{}", unknown.vid, unknown.pid);
+        probe.notes = format!(
+            "自动探测生成；模板 {}（{}）。识别有误可删除本文件。",
+            template.id, template.label
+        );
+        probe.source = "auto-probe".to_string();
+    }
+    // 运行期保留模板 id，让解析层的按 id 特判（如 steelseries 回显校验）继续生效。
+    probe.enabled = true;
+    probe.known_ids = vec![profiles::KnownId {
+        vid: unknown.vid.clone(),
+        pid: unknown.pid.clone(),
+        wired_pid: String::new(),
+    }];
+    probe.match_rule = profiles::MatchRule {
+        usage_page: unknown.usage_page,
+        usage: Some(unknown.usage),
+        interface: None,
+        collection: None,
+        feature_len: None,
+        ignore_usage_page: false,
+        require_pid_hit: true,
+    };
+    if run {
+        probe.sampling.attempts = 1;
+        probe.sampling.stable_count = 1;
+        probe.sampling.request_timeout_ms = 400;
+        probe.sampling.min_interval_s = None;
+        if probe.request.transport == profiles::Transport::Passive {
+            probe.sampling.total_timeout_s = probe.sampling.total_timeout_s.max(4.0);
+        }
+    }
+    probe
+}
+
+/// 探测命中后落盘自动协议 JSON。
+fn write_probe_profile(
+    dirs: &[PathBuf],
+    template: &profiles::Profile,
+    unknown: &UnknownHid,
+) -> Result<profiles::Profile, String> {
+    let probe = probe_profile_for(template, unknown, false);
+    let dir = dirs.first().ok_or("缺少 device_profiles 目录")?;
+    let path = dir.join(format!("{}.json", probe.id));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let json = profile_json(&probe);
+    let text = serde_json::to_string_pretty(&json).map_err(|err| err.to_string())?;
+    std::fs::write(&path, text).map_err(|err| err.to_string())?;
+    Ok(probe)
+}
+
+/// 对未知接口轮试全部协议模板；命中（复读稳定且电量有效）即生成协议 JSON 落盘。
+///
+/// 探测参数独立于协议正常读取：单次读超时 400ms、attempts=1；命中后隔 200ms
+/// 复读一次做稳定校验（协议内部 sleep 原样保留）。主动请求按完整签名去重后
+/// 每个签名只发一次，原始回包交给组内不同回包解析器分别评估；被动协议排在
+/// 最后单独走慢通道（保留 2.5s 首帧等待）。
+pub fn probe_unknown_with<F: FnMut(usize, usize)>(
+    dirs: &[PathBuf],
+    unknown: &UnknownHid,
+    cancel: &AtomicBool,
+    mut progress: F,
+) -> Result<ProbeResult, String> {
     let (table, _errors) = profiles::load(dirs);
     let spec = DeviceSpec {
         id: format!(
@@ -768,70 +1172,119 @@ pub fn probe_unknown(dirs: &[PathBuf], unknown: &UnknownHid) -> Result<ProbeResu
         model: String::new(),
         instance: String::new(),
     };
+    let caps = unknown.caps();
     let mut ids: Vec<&String> = table.keys().collect();
     ids.sort();
-    for id in ids {
-        let template = &table[id];
-        let mut probe = template.clone();
-        probe.id = format!(
-            "auto-{}-{:04x}",
-            unknown.vid.to_lowercase(),
-            unknown.usage_page
-        );
-        probe.label = format!("自动适配 {}:{}", unknown.vid, unknown.pid);
-        probe.notes = format!(
-            "自动探测生成；模板 {}（{}）。识别有误可删除本文件。",
-            template.id, template.label
-        );
-        probe.source = "auto-probe".to_string();
-        probe.enabled = true;
-        probe.known_ids = vec![profiles::KnownId {
-            vid: unknown.vid.clone(),
-            pid: unknown.pid.clone(),
-            wired_pid: String::new(),
-        }];
-        probe.match_rule = profiles::MatchRule {
-            usage_page: unknown.usage_page,
-            usage: Some(unknown.usage),
-            interface: None,
-            collection: None,
-            feature_len: None,
-            ignore_usage_page: false,
-            require_pid_hit: true,
+    let templates: Vec<&profiles::Profile> = ids
+        .into_iter()
+        .map(|id| &table[id])
+        .filter(|template| template_fits_caps(template, caps))
+        .collect();
+    let groups = dedupe_request_groups(&templates);
+    let total = groups.len();
+    let (passive, active): (Vec<_>, Vec<_>) = groups
+        .into_iter()
+        .partition(|group| group[0].request.transport == profiles::Transport::Passive);
+    let ordered: Vec<Vec<&profiles::Profile>> = active.into_iter().chain(passive).collect();
+
+    progress(0, total);
+    for (index, group) in ordered.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return cancelled_probe();
+        }
+        let representative = group[0];
+        if representative.request.transport == profiles::Transport::Passive {
+            for template in group {
+                if cancel.load(Ordering::Relaxed) {
+                    return cancelled_probe();
+                }
+                let run = probe_profile_for(template, unknown, true);
+                let first = hid::read_by_profile(&spec, &run);
+                if first.state != BatteryState::Ok {
+                    continue;
+                }
+                let Some(level) = first.level else {
+                    continue;
+                };
+                if !probe_accepts_level(template, level) {
+                    continue;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+                if cancel.load(Ordering::Relaxed) {
+                    return cancelled_probe();
+                }
+                let second = hid::read_by_profile(&spec, &run);
+                if second.state != BatteryState::Ok {
+                    continue;
+                }
+                let Some(second_level) = second.level else {
+                    continue;
+                };
+                if (i32::from(second_level) - i32::from(level)).abs() > 8
+                    || !probe_accepts_level(template, second_level)
+                {
+                    continue;
+                }
+                let saved = write_probe_profile(dirs, template, unknown)?;
+                progress(index + 1, total);
+                return Ok(ProbeResult {
+                    ok: true,
+                    template_id: template.id.clone(),
+                    level: Some(level),
+                    charging: second.charging,
+                    profile_id: saved.id.clone(),
+                    text: format!("已适配 · 电量 {level}%（模板 {}）", template.label),
+                });
+            }
+            progress(index + 1, total);
+            continue;
+        }
+
+        let run_profile = probe_profile_for(representative, unknown, true);
+        let Some(reply) = hid::probe_exchange(&spec, &run_profile) else {
+            progress(index + 1, total);
+            continue;
         };
-        let first = hid::read_by_profile(&spec, &probe);
-        if first.state != BatteryState::Ok {
-            continue;
+        for template in group {
+            if cancel.load(Ordering::Relaxed) {
+                return cancelled_probe();
+            }
+            let Some((level, _charging)) = hid::evaluate_probe_reply(template, &reply) else {
+                continue;
+            };
+            if !probe_accepts_level(template, level) {
+                continue;
+            }
+            // 稳定性：隔 200ms 复读一次，电量接近才算命中（防随机字节误判）
+            std::thread::sleep(Duration::from_millis(200));
+            if cancel.load(Ordering::Relaxed) {
+                return cancelled_probe();
+            }
+            let Some(second_reply) = hid::probe_exchange(&spec, &run_profile) else {
+                continue;
+            };
+            let Some((second_level, second_charging)) =
+                hid::evaluate_probe_reply(template, &second_reply)
+            else {
+                continue;
+            };
+            if (i32::from(second_level) - i32::from(level)).abs() > 8
+                || !probe_accepts_level(template, second_level)
+            {
+                continue;
+            }
+            let saved = write_probe_profile(dirs, template, unknown)?;
+            progress(index + 1, total);
+            return Ok(ProbeResult {
+                ok: true,
+                template_id: template.id.clone(),
+                level: Some(level),
+                charging: second_charging,
+                profile_id: saved.id.clone(),
+                text: format!("已适配 · 电量 {level}%（模板 {}）", template.label),
+            });
         }
-        let Some(level) = first.level else {
-            continue;
-        };
-        // 稳定性：隔 200ms 再读一次，电量接近才算命中（防随机字节误判）
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let second = hid::read_by_profile(&spec, &probe);
-        let stable = second
-            .level
-            .map(|value| (i32::from(value) - i32::from(level)).abs() <= 8)
-            .unwrap_or(false);
-        if !stable {
-            continue;
-        }
-        let dir = dirs.first().ok_or("缺少 device_profiles 目录")?;
-        let path = dir.join(format!("{}.json", probe.id));
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-        }
-        let json = profile_json(&probe);
-        let text = serde_json::to_string_pretty(&json).map_err(|err| err.to_string())?;
-        std::fs::write(&path, text).map_err(|err| err.to_string())?;
-        return Ok(ProbeResult {
-            ok: true,
-            template_id: template.id.clone(),
-            level: Some(level),
-            charging: second.charging,
-            profile_id: probe.id.clone(),
-            text: format!("已适配 · 电量 {level}%（模板 {}）", template.label),
-        });
+        progress(index + 1, total);
     }
     Ok(ProbeResult {
         ok: false,
@@ -925,7 +1378,7 @@ fn is_hid_candidate(device: &hid::HidDevice, table: &HashMap<String, profiles::P
 ///
 /// 这些通道不走 profile 表，身份键分别是槽位、接口路径或 MAC，
 /// 所以单独枚举后拼成和 HID 一样的 ，添加窗不用区分来源。
-fn scan_channels() -> Vec<DiscoveredDevice> {
+fn scan_channels(wgi_pads: &[crate::wgi::PadDevice], claimed: &HashSet<String>) -> Vec<DiscoveredDevice> {
     let mut out = Vec::new();
     let empty = |id: String, label: String, profile: &str, link: &str| DiscoveredDevice {
         id: id.clone(),
@@ -942,6 +1395,7 @@ fn scan_channels() -> Vec<DiscoveredDevice> {
         model: String::new(),
         model_label: String::new(),
         model_candidates: Vec::new(),
+        shared_conflict: false,
         instance: id,
         hit: false,
         level: None,
@@ -949,10 +1403,10 @@ fn scan_channels() -> Vec<DiscoveredDevice> {
     };
 
     // 手柄：身份键是槽位，read_one 按 dev.pid 解析。
-    for pad in crate::wgi::read_all() {
+    for pad in wgi_pads {
         let mut device = empty(
             format!("wgi:{}", pad.index),
-            pad.label,
+            clean_device_label(&pad.label, &format!("手柄 {}", pad.index + 1)),
             crate::wgi::PROFILE_ID,
             crate::wgi::LINK,
         );
@@ -989,6 +1443,34 @@ fn scan_channels() -> Vec<DiscoveredDevice> {
         device.charging = found.charging;
         out.push(device);
     }
+    for found in crate::stdhid::read_all() {
+        let key = format!(
+            "{}:{}:{}",
+            found.vid.to_ascii_lowercase(),
+            found.pid.to_ascii_lowercase(),
+            crate::hid::instance_of(&found.addr).to_ascii_lowercase()
+        );
+        if claimed.contains(&key) {
+            continue;
+        }
+        let label = clean_device_label(&found.label, "标准 HID 设备");
+        let mut device = empty(
+            found.addr.clone(),
+            label.clone(),
+            crate::stdhid::PROFILE_ID,
+            crate::stdhid::LINK,
+        );
+        device.vid = found.vid;
+        device.pid = found.pid;
+        device.icon = if found.icon.is_empty() {
+            guess_icon(0, 0, false, &label)
+        } else {
+            found.icon
+        };
+        device.instance = found.addr;
+        device.level = Some(found.level);
+        out.push(device);
+    }
     for found in crate::hidpp::read_all() {
         let mut device = empty(
             found.addr.clone(),
@@ -1005,7 +1487,7 @@ fn scan_channels() -> Vec<DiscoveredDevice> {
     for found in crate::gatt::read_all() {
         let mut device = empty(
             format!("gatt:{}", found.addr),
-            found.label,
+            clean_device_label(&found.label, "蓝牙设备"),
             crate::gatt::PROFILE_ID,
             crate::gatt::LINK,
         );
@@ -1017,7 +1499,7 @@ fn scan_channels() -> Vec<DiscoveredDevice> {
     for (addr, name, reading) in crate::bleadv::read_all() {
         let mut device = empty(
             format!("bleadv:{addr}"),
-            name.unwrap_or_else(|| "TWS 耳机".to_string()),
+            clean_device_label(name.as_deref().unwrap_or(""), "蓝牙设备"),
             crate::bleadv::PROFILE_ID,
             crate::bleadv::LINK,
         );
@@ -1030,7 +1512,7 @@ fn scan_channels() -> Vec<DiscoveredDevice> {
     for found in crate::rfcomm::read_all() {
         let mut device = empty(
             format!("rfcomm:{}", found.addr),
-            found.label,
+            clean_device_label(&found.label, "蓝牙设备"),
             crate::rfcomm::PROFILE_ID,
             crate::rfcomm::LINK,
         );
@@ -1099,26 +1581,476 @@ fn bt_icon(label: &str) -> String {
     }
 }
 
-pub fn to_device_value(device: &DiscoveredDevice) -> Value {
-    let mut map = Map::new();
-    map.insert("id".to_string(), Value::from(device.id.clone()));
-    map.insert("key".to_string(), Value::from(device.id.clone()));
-    map.insert("label".to_string(), Value::from(device.label.clone()));
-    map.insert("vid".to_string(), Value::from(device.vid.clone()));
-    map.insert("pid".to_string(), Value::from(device.pid.clone()));
-    map.insert(
-        "wired_pid".to_string(),
-        Value::from(device.wired_pid.clone()),
+// ---------------------------------------------------------------------------
+// Device diagnostics (default-off; called only from an explicit test)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct DiagInterfaceRow {
+    /// 完整接口路径（仅用于采集器白名单过滤，不写入日志）。
+    pub path: String,
+    pub masked: String,
+    pub usage_page: u16,
+    pub usage: u16,
+    pub in_len: u16,
+    pub out_len: u16,
+    pub feat_len: u16,
+    pub matched: bool,
+    pub reason: String,
+    pub product: String,
+    pub manufacturer: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TargetSnapshot {
+    pub online: bool,
+    pub detail: String,
+    pub resolved_instance: String,
+    pub profile_id: String,
+    pub profile_label: String,
+    pub profile_found: bool,
+    pub matched_profile_id: Option<String>,
+    pub matched_profile_label: Option<String>,
+    pub note: Option<String>,
+    pub model_code: Option<u16>,
+    pub model_code_attempted: bool,
+    pub candidates: Vec<models::ModelChoice>,
+    pub selected_model_id: String,
+    pub selected_model_label: String,
+    pub configured_model: String,
+    pub shared_conflict: bool,
+    pub mismatch_note: Option<String>,
+    pub product: String,
+    pub manufacturer: String,
+    pub name_ok: bool,
+    pub name_note: String,
+    pub interfaces: Vec<DiagInterfaceRow>,
+    pub target_paths: Vec<String>,
+    pub total_hid_interfaces: usize,
+    pub probe_interface: Option<hid::HidInterfaceInfo>,
+}
+
+pub fn target_snapshot_with(
+    dev: &DeviceSpec,
+    table: &HashMap<String, profiles::Profile>,
+    model_table: &HashMap<String, models::Model>,
+) -> TargetSnapshot {
+    let all = hid::list_all_interfaces(true);
+    target_snapshot_from(dev, table, model_table, all)
+}
+
+fn target_snapshot_from(
+    dev: &DeviceSpec,
+    table: &HashMap<String, profiles::Profile>,
+    model_table: &HashMap<String, models::Model>,
+    all: Vec<hid::HidInterfaceInfo>,
+) -> TargetSnapshot {
+    let total_hid_interfaces = all.len();
+    let vid = dev.vid.trim().to_ascii_uppercase();
+    let pid = dev.pid.trim().to_ascii_uppercase();
+    let wired_pid = dev.wired_pid.trim().to_ascii_uppercase();
+    let configured_instance = dev.instance.trim();
+    let mut snapshot = TargetSnapshot {
+        total_hid_interfaces,
+        configured_model: dev.model.trim().to_string(),
+        ..Default::default()
+    };
+    let explicit_profile = dev.profile.trim().to_lowercase();
+    let effective_profile = profiles::for_device(dev, table);
+    snapshot.profile_found = effective_profile.is_some();
+    snapshot.profile_id = effective_profile
+        .map(|profile| profile.id.clone())
+        .unwrap_or_else(|| {
+            if explicit_profile.is_empty() {
+                String::new()
+            } else {
+                explicit_profile.clone()
+            }
+        });
+    snapshot.profile_label = effective_profile
+        .map(|profile| profile.label.clone())
+        .unwrap_or_default();
+
+    if vid.is_empty() || pid.is_empty() {
+        snapshot.online = false;
+        snapshot.detail = "配置缺少 VID:PID，无法匹配当前枚举接口（仅配置记录）".to_string();
+        snapshot.name_note = "未枚举，名称未读取".to_string();
+        return snapshot;
+    }
+    let pid_matches = |device: &hid::HidDevice| {
+        device.vid.eq_ignore_ascii_case(&vid)
+            && (device.pid.eq_ignore_ascii_case(&pid)
+                || (!wired_pid.is_empty() && device.pid.eq_ignore_ascii_case(&wired_pid)))
+    };
+    let vid_pid_count = all
+        .iter()
+        .filter(|info| pid_matches(&info.dev))
+        .count();
+    if vid_pid_count == 0 {
+        snapshot.online = false;
+        snapshot.detail = format!(
+            "当前枚举未找到 {vid}:{pid} 的 HID 接口（设备未连接/接收器未插入/名称未识别）"
+        );
+        snapshot.name_note = "未枚举，名称未读取".to_string();
+        return snapshot;
+    }
+    let resolved_instance = if !configured_instance.is_empty() {
+        let found = all.iter().any(|info| {
+            pid_matches(&info.dev) && info.dev.instance.eq_ignore_ascii_case(configured_instance)
+        });
+        if !found {
+            snapshot.online = false;
+            snapshot.detail = format!(
+                "未找到配置实例（配置 {}；当前同 VID:PID 有 {} 个接口，实例可能已变化；保守判离线）",
+                crate::diag::mask_instance(configured_instance),
+                vid_pid_count
+            );
+            snapshot.name_note = "未枚举到目标实例，名称未读取".to_string();
+            return snapshot;
+        }
+        configured_instance.to_string()
+    } else {
+        let mut instances: Vec<String> = Vec::new();
+        for info in &all {
+            if pid_matches(&info.dev)
+                && !info.dev.instance.is_empty()
+                && !instances
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(&info.dev.instance))
+            {
+                instances.push(info.dev.instance.clone());
+            }
+        }
+        if instances.len() > 1 {
+            snapshot.online = false;
+            snapshot.detail = format!(
+                "配置缺少实例标识，且同 VID:PID 存在 {} 个不同实例，无法安全确定目标（保守判离线）",
+                instances.len()
+            );
+            snapshot.name_note = "目标实例不明确，名称未读取".to_string();
+            return snapshot;
+        }
+        if let Some(instance) = instances.into_iter().next() {
+            instance
+        } else {
+            snapshot.online = false;
+            snapshot.detail = format!("同 VID:PID 的 {vid_pid_count} 个接口缺少实例标识");
+            snapshot.name_note = "目标实例不明确，名称未读取".to_string();
+            return snapshot;
+        }
+    };
+    snapshot.resolved_instance = resolved_instance.clone();
+    let targets: Vec<&hid::HidInterfaceInfo> = all
+        .iter()
+        .filter(|info| {
+            pid_matches(&info.dev)
+                && info
+                    .dev
+                    .instance
+                    .eq_ignore_ascii_case(&resolved_instance)
+        })
+        .collect();
+    snapshot.target_paths = targets
+        .iter()
+        .map(|info| info.dev.path.clone())
+        .collect();
+
+    // 复用 discover 现有匹配：协议挑选（含会话型号码分流）与型号目录。
+    let pick = targets
+        .first()
+        .and_then(|info| pick_profile(&info.dev, table));
+    let exact = profiles::exact_matches(&vid, &pid, &wired_pid, table);
+    let model_code_attempted = exact.len() > 1
+        && (exact.iter().any(|profile| profile.model_code.is_some()) || cross_vendor(&exact));
+    let model_code = pick.as_ref().and_then(|pick| pick.model_code);
+    let pick_profile_ref = pick.as_ref().map(|pick| pick.profile);
+    if let Some(profile) = pick_profile_ref {
+        snapshot.matched_profile_id = Some(profile.id.clone());
+        snapshot.matched_profile_label = Some(profile.label.clone());
+        if !snapshot.profile_found {
+            snapshot.note = Some(format!(
+                "配置协议「{}」未找到；VID:PID 匹配到内置协议「{}」，但实际读取仍按配置协议判定",
+                snapshot.profile_id, profile.id
+            ));
+        }
+    }
+    snapshot.model_code = model_code;
+    snapshot.model_code_attempted = model_code_attempted;
+
+    let product_for_pick = targets
+        .iter()
+        .map(|info| info.dev.product.as_str())
+        .find(|text| !text.trim().is_empty() && !is_garbled(text.trim()))
+        .unwrap_or("");
+    let model_pick = models::pick(
+        &vid,
+        &pid,
+        &wired_pid,
+        model_code,
+        product_for_pick,
+        model_table,
     );
-    map.insert("profile".to_string(), Value::from(device.profile.clone()));
-    map.insert("link".to_string(), Value::from(device.link.clone()));
-    map.insert("bt_addr".to_string(), Value::from(device.bt_addr.clone()));
-    map.insert("icon".to_string(), Value::from(device.icon.clone()));
-    map.insert("color".to_string(), Value::from(device.color.clone()));
-    map.insert("colors".to_string(), Value::Object(Map::new()));
-    map.insert("model".to_string(), Value::from(device.model.clone()));
-    map.insert("instance".to_string(), Value::from(device.instance.clone()));
-    Value::Object(map)
+    snapshot.candidates = model_pick
+        .candidates
+        .iter()
+        .map(|model| models::choice(model))
+        .collect();
+    snapshot.shared_conflict = protocol_conflict(&model_pick.candidates, table);
+    let configured_model = if snapshot.configured_model.is_empty() {
+        None
+    } else {
+        model_table.get(&snapshot.configured_model)
+    };
+    let chosen = configured_model.or(model_pick.selected);
+    snapshot.selected_model_id = chosen.map(|model| model.id.clone()).unwrap_or_default();
+    snapshot.selected_model_label = chosen.map(|model| model.label.clone()).unwrap_or_default();
+
+    if let Some(code) = model_code {
+        if let Some(expected) = model_pick
+            .candidates
+            .iter()
+            .copied()
+            .find(|model| model.model_code == Some(code))
+        {
+            if let Some(configured) = configured_model
+                && !configured.id.eq_ignore_ascii_case(&expected.id)
+            {
+                snapshot.mismatch_note = Some(format!(
+                    "显示型号与实际不符：会话型号码 0x{code:04X} 对应「{}」，当前配置型号为「{}」",
+                    expected.label, configured.label
+                ));
+            }
+        } else if let Some(configured) = configured_model
+            && let Some(configured_code) = configured.model_code
+            && configured_code != code
+        {
+            snapshot.mismatch_note = Some(format!(
+                "显示型号与实际不符：会话型号码 0x{code:04X}，当前配置型号「{}」记录型号码为 0x{configured_code:04X}",
+                configured.label
+            ));
+        }
+    }
+
+    // 每个目标实例接口的匹配/跳过原因。
+    for info in &targets {
+        let (matched, reason) = if let Some(profile) = effective_profile {
+            match hid::classify_interface(info, dev, profile) {
+                Ok(()) => (true, "命中：可按当前协议尝试读取".to_string()),
+                Err(reason) => (false, format!("跳过：{reason}")),
+            }
+        } else {
+            (false, "跳过：当前配置协议不存在或未命中".to_string())
+        };
+        snapshot.interfaces.push(DiagInterfaceRow {
+            path: info.dev.path.clone(),
+            masked: crate::diag::mask_path(&info.dev.path),
+            usage_page: info.dev.usage_page,
+            usage: info.dev.usage,
+            in_len: info.in_len,
+            out_len: info.out_len,
+            feat_len: info.feat_len,
+            matched,
+            reason,
+            product: info.dev.product.clone(),
+            manufacturer: info.dev.manufacturer.clone(),
+        });
+    }
+    snapshot.probe_interface = targets
+        .iter()
+        .find(|info| {
+            snapshot
+                .interfaces
+                .iter()
+                .any(|row| row.path == info.dev.path && row.matched)
+        })
+        .or_else(|| targets.iter().find(|info| info.dev.usage_page >= 0xFF00))
+        .or_else(|| targets.first())
+        .map(|info| (*info).clone());
+
+    // 名称读取结果：优先取命中/厂商接口的产品串，空串或乱码明确记录失败。
+    let name_source = snapshot
+        .interfaces
+        .iter()
+        .find(|row| row.matched && !row.product.trim().is_empty())
+        .or_else(|| snapshot.interfaces.iter().find(|row| !row.product.trim().is_empty()))
+        .or_else(|| snapshot.interfaces.first());
+    if let Some(row) = name_source {
+        snapshot.product = row.product.trim().to_string();
+        snapshot.manufacturer = row.manufacturer.trim().to_string();
+        snapshot.name_ok =
+            !snapshot.product.is_empty() && !is_garbled(&snapshot.product);
+        snapshot.name_note = if snapshot.name_ok {
+            "成功".to_string()
+        } else if snapshot.product.is_empty() {
+            "失败（产品串为空，HidD_GetProductString 未读到）".to_string()
+        } else {
+            "失败（产品串乱码，已按回退名处理）".to_string()
+        };
+    } else {
+        snapshot.name_ok = false;
+        snapshot.name_note = "失败（目标实例无接口数据）".to_string();
+    }
+    snapshot.online = true;
+    snapshot.detail = format!(
+        "本次枚举在线（目标实例 {}，共 {} 个接口）",
+        crate::diag::mask_instance(&resolved_instance),
+        snapshot.interfaces.len()
+    );
+    snapshot
+}
+
+/// 模板试读的单条结果（只记录，不保存协议）。
+#[derive(Clone, Debug)]
+pub struct TemplateProbeReport {
+    pub template_id: String,
+    pub template_label: String,
+    pub transport: String,
+    pub request: String,
+    pub outcome: String,
+    pub hit_level: Option<u8>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TemplateSweepResult {
+    pub reports: Vec<TemplateProbeReport>,
+    pub groups_total: usize,
+    pub skipped_budget: usize,
+    pub skipped_passive: usize,
+    pub hits: usize,
+}
+
+fn template_request_preview(profile: &profiles::Profile) -> String {
+    if let Some(steps) = &profile.request.steps {
+        return format!("多步请求（{} 步）", steps.len());
+    }
+    let hex = profile
+        .request
+        .payload
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if profile.request.transport == profiles::Transport::Passive {
+        let in_len = profile.request.in_len.unwrap_or(0);
+        return format!("被动监听（等待 Input Report，in_len={in_len}）");
+    }
+    hex
+}
+
+/// 轮试现有内置模板：只对目标实例接口发已有模板请求，只记录结果，绝不保存协议。
+pub fn sweep_builtin_templates(
+    target: &DeviceSpec,
+    resolved_instance: &str,
+    interface: &hid::HidInterfaceInfo,
+    table: &HashMap<String, profiles::Profile>,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    on_report: &mut dyn FnMut(&TemplateProbeReport),
+) -> TemplateSweepResult {
+    let mut result = TemplateSweepResult::default();
+    let unknown = UnknownHid {
+        id: format!("diag-{}{}", target.vid.to_lowercase(), target.pid.to_lowercase()),
+        vid: target.vid.trim().to_ascii_uppercase(),
+        pid: target.pid.trim().to_ascii_uppercase(),
+        usage_page: interface.dev.usage_page,
+        usage: interface.dev.usage,
+        product: interface.dev.product.clone(),
+        in_len: interface.in_len,
+        out_len: interface.out_len,
+        feat_len: interface.feat_len,
+    };
+    let caps = unknown.caps();
+    let mut ids: Vec<&String> = table.keys().collect();
+    ids.sort();
+    let templates: Vec<&profiles::Profile> = ids
+        .into_iter()
+        .map(|id| &table[id])
+        .filter(|template| template_fits_caps(template, caps))
+        .collect();
+    let groups = dedupe_request_groups(&templates);
+    let (passive, active): (Vec<_>, Vec<_>) = groups
+        .into_iter()
+        .partition(|group| group[0].request.transport == profiles::Transport::Passive);
+    result.skipped_passive = passive.len();
+    result.groups_total = active.len();
+    let mut spec = DeviceSpec {
+        id: format!("diag-{}", target.vid.to_lowercase()),
+        vid: target.vid.clone(),
+        pid: target.pid.clone(),
+        link: if interface.dev.is_bluetooth {
+            "蓝牙".to_string()
+        } else {
+            "2.4G".to_string()
+        },
+        instance: resolved_instance.to_string(),
+        ..Default::default()
+    };
+    spec.wired_pid = target.wired_pid.clone();
+    for (index, group) in active.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            result.skipped_budget = active.len() - index;
+            break;
+        }
+        let representative = group[0];
+        let mut run = probe_profile_for(representative, &unknown, true);
+        run.sampling.request_timeout_ms = run.sampling.request_timeout_ms.min(350);
+        let reply = hid::probe_exchange(&spec, &run);
+        let label = if group.len() > 1 {
+            format!("{} 等 {} 个同请求模板", representative.label, group.len())
+        } else {
+            representative.label.clone()
+        };
+        let request = template_request_preview(representative);
+        let transport = match representative.request.transport {
+            profiles::Transport::WriteRead => "HID 写读",
+            profiles::Transport::FeatureRead => "HID Feature 读",
+            profiles::Transport::FeatureWriteRead => "HID Feature 写读",
+            profiles::Transport::Passive => "被动监听",
+        }
+        .to_string();
+        let report = match reply {
+            None => TemplateProbeReport {
+                template_id: representative.id.clone(),
+                template_label: label,
+                transport,
+                request,
+                outcome: "无回包/超时或写入失败（原始 I/O 见上方记录）".to_string(),
+                hit_level: None,
+            },
+            Some(reply) => {
+                let hit = group.iter().find_map(|template| {
+                    let (level, _charging) = hid::evaluate_probe_reply(template, &reply)?;
+                    probe_accepts_level(template, level).then_some((*template, level))
+                });
+                match hit {
+                    Some((template, level)) => {
+                        result.hits += 1;
+                        TemplateProbeReport {
+                            template_id: template.id.clone(),
+                            template_label: template.label.clone(),
+                            transport,
+                            request,
+                            outcome: format!(
+                                "命中模板解析：电量 {level}%（仅记录，未保存协议文件）"
+                            ),
+                            hit_level: Some(level),
+                        }
+                    }
+                    None => TemplateProbeReport {
+                        template_id: representative.id.clone(),
+                        template_label: label,
+                        transport,
+                        request,
+                        outcome: "收到回包但模板解析被拒（长度/标记/状态/电量范围不符）".to_string(),
+                        hit_level: None,
+                    },
+                }
+            }
+        };
+        on_report(&report);
+        result.reports.push(report);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1126,15 +2058,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn batch_choice_transforms_match_standalone_apis_without_hardware() {
+    fn batch_choice_transforms_are_sorted_and_unique() {
         let (table, errors) = profiles::load(&[]);
         assert!(errors.is_empty());
         let model_table = models::load(&table);
         let choices = profile_choices_from_table(&table);
-        assert_eq!(
-            serde_json::to_value(&choices).unwrap(),
-            serde_json::to_value(profile_choices(&[])).unwrap()
-        );
         assert_eq!(choices[0].id, "");
         assert_eq!(choices[0].label, "不指定");
         assert_eq!(choices[0].vendor, "自动");
@@ -1143,15 +2071,13 @@ mod tests {
                 .windows(2)
                 .all(|pair| { (&pair[0].vendor, &pair[0].id) <= (&pair[1].vendor, &pair[1].id) })
         );
-        let mut choices = model_choices_from_table(&model_table);
+        let choices = model_choices_from_table(&model_table);
         assert!(choices.windows(2).all(|pair| {
             (&pair[0].vendor, &pair[0].label) <= (&pair[1].vendor, &pair[1].label)
         }));
-        // 原排序不裁决同 vendor/label 的并列项；比较全部字段时按 id 对齐。
-        let mut independent = model_choices(&[]);
-        choices.sort_by(|a, b| a.id.cmp(&b.id));
-        independent.sort_by(|a, b| a.id.cmp(&b.id));
-        assert_eq!(choices, independent);
+        let ids: std::collections::HashSet<&str> =
+            choices.iter().map(|choice| choice.id.as_str()).collect();
+        assert_eq!(ids.len(), choices.len(), "model choice ids stay unique");
     }
 
     #[test]
@@ -1312,6 +2238,26 @@ mod tests {
     }
 
     #[test]
+    fn shared_id_conflict_only_when_candidate_wire_protocols_differ() {
+        let (mut table, errors) = profiles::load(&[]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let model_table = models::load(&table);
+        let pick = models::pick("0C45", "FEFE", "", None, "", &model_table);
+        assert_eq!(pick.candidates.len(), 3);
+        // eweadn-x87 / X87 Pro 与 sonix-keyboard 使用同一帧，不算协议冲突。
+        assert!(!protocol_conflict(&pick.candidates, &table));
+
+        let mut variant = table["sonix-keyboard"].clone();
+        variant.id = "sonix-variant".to_owned();
+        variant.response.level.offset = 5;
+        table.insert(variant.id.clone(), variant);
+        let model_table = models::load(&table);
+        let pick = models::pick("0C45", "FEFE", "", None, "", &model_table);
+        assert_eq!(pick.candidates.len(), 4);
+        assert!(protocol_conflict(&pick.candidates, &table));
+    }
+
+    #[test]
     fn model_label_drops_the_parenthesised_link_hint() {
         assert_eq!(model_label("VXE V3 NK (2.4G)"), "VXE V3 NK");
         assert_eq!(model_label("ATK A9 Air（蓝牙）"), "ATK A9 Air");
@@ -1362,5 +2308,264 @@ mod tests {
         assert_eq!(unique_id("vidpid", &mut used), "vidpid-2");
         assert_eq!(unique_id("vidpid", &mut used), "vidpid-3");
         assert_eq!(unique_id("other", &mut used), "other");
+    }
+
+    #[test]
+    fn auto_profile_ids_include_pid_and_usage() {
+        assert_eq!(
+            auto_profile_id("0C45", "FEFE", 0xFF60, 0x0061),
+            "auto-0c45-fefe-ff60-0061"
+        );
+        assert_ne!(
+            auto_profile_id("1234", "0001", 0xFF00, 0x0001),
+            auto_profile_id("1234", "0002", 0xFF00, 0x0001)
+        );
+    }
+
+    #[test]
+    fn probe_caps_filter_only_drops_templates_that_cannot_fit() {
+        let (table, errors) = profiles::load(&[]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let small = hid::ReportCaps {
+            in_len: 16,
+            out_len: 16,
+            feat_len: 0,
+        };
+        assert!(!template_fits_caps(&table["sonix-keyboard"], small));
+        assert!(template_fits_caps(&table["sonix-keyboard"], hid::ReportCaps::default()));
+        // out_len/in_len 为 null 表示沿用接口长度，小接口也能装下。
+        let null_len = profiles::normalize(
+            &serde_json::json!({
+                "id": "null-lens",
+                "label": "null lens",
+                "request": {"transport": "write_read", "payload_hex": "01"},
+                "response": {"min_length": 2}
+            }),
+            "test",
+            "null-lens",
+        )
+        .unwrap();
+        assert!(template_fits_caps(&null_len, small));
+        let feature = &table["jbl-quantum-350"];
+        assert!(!template_fits_caps(feature, small));
+        assert!(template_fits_caps(
+            feature,
+            hid::ReportCaps {
+                in_len: 0,
+                out_len: 0,
+                feat_len: 68
+            }
+        ));
+    }
+
+    #[test]
+    fn request_signature_groups_keep_every_response_parser() {
+        let (table, errors) = profiles::load(&[]);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut ids: Vec<&String> = table.keys().collect();
+        ids.sort();
+        let templates: Vec<&profiles::Profile> = ids.iter().map(|id| &table[*id]).collect();
+        let groups = dedupe_request_groups(&templates);
+        let total: usize = groups.iter().map(Vec::len).sum();
+        assert_eq!(total, templates.len());
+        assert!(groups.len() < templates.len(), "191 条应合并掉重复请求");
+        let shared = groups.iter().any(|group| {
+            let ids: Vec<&str> = group.iter().map(|profile| profile.id.as_str()).collect();
+            ids.contains(&"eweadn-x87") && ids.contains(&"sonix-keyboard")
+        });
+        assert!(shared, "同一请求签名的不同回包解析器都要保留");
+    }
+
+    #[test]
+    fn garbled_labels_fall_back_and_channel_rows_merge_by_bt_addr() {
+        assert_eq!(clean_device_label("  ", "未知设备"), "未知设备");
+        assert_eq!(clean_device_label("键盘\u{FFFD}", "未知设备"), "未知设备");
+        assert_eq!(clean_device_label("锟斤拷", "蓝牙设备"), "蓝牙设备");
+        assert_eq!(clean_device_label(" Normal Keyboard ", "未知设备"), "Normal Keyboard");
+        assert_eq!(device_fallback_label("HP", "2.4G"), "HP 设备");
+        assert_eq!(device_fallback_label("", "2.4G"), "未知设备");
+        assert_eq!(device_fallback_label("HP", "蓝牙"), "蓝牙设备");
+        let make = |profile: &str, bt_addr: &str| DiscoveredDevice {
+            id: profile.to_string(),
+            label: profile.to_string(),
+            vid: String::new(),
+            pid: String::new(),
+            wired_pid: String::new(),
+            link: crate::bt::LINK.to_string(),
+            bt_addr: bt_addr.to_string(),
+            icon: String::new(),
+            color: "blue".to_string(),
+            profile: profile.to_string(),
+            profile_label: String::new(),
+            model: String::new(),
+            model_label: String::new(),
+            model_candidates: Vec::new(),
+            shared_conflict: false,
+            instance: String::new(),
+            hit: true,
+            level: None,
+            charging: false,
+        };
+        let mut out = vec![make("bt-audio", "AABBCCDDEEFF")];
+        merge_channel_rows(&mut out, vec![make("gatt", "aabbccddeeff"), make("bleadv", "112233445566")]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].profile, "gatt");
+        assert_eq!(out[1].profile, "bleadv");
+        merge_channel_rows(&mut out, vec![make("rfcomm", "aabbccddeeff")]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].profile, "rfcomm");
+    }
+
+    #[test]
+    fn virtual_xbox_pad_wgi_match_pua_garble_and_merge_color() {
+        let pad = crate::wgi::PadDevice {
+            index: 0,
+            label: "Xbox Controller".to_string(),
+            level: 87,
+            charging: false,
+            vendor_id: 0x045E,
+            product_id: 0x02FD,
+        };
+        assert!(wgi_matches(&[pad.clone()], "045e", "02fd"));
+        assert!(!wgi_matches(&[pad.clone()], "045E", "028E"));
+        assert!(!wgi_matches(&[pad], "", "02FD"));
+        // 私用区字符 / 控制字符同样算乱码，回退通用名。
+        assert_eq!(clean_device_label("键盘\u{E001}", "未知设备"), "未知设备");
+        assert_eq!(clean_device_label("A\u{0001}B", "未知设备"), "未知设备");
+
+        let make = |profile: &str, color: &str| DiscoveredDevice {
+            id: profile.to_string(),
+            label: profile.to_string(),
+            vid: String::new(),
+            pid: String::new(),
+            wired_pid: String::new(),
+            link: crate::bt::LINK.to_string(),
+            bt_addr: "AABBCCDDEEFF".to_string(),
+            icon: String::new(),
+            color: color.to_string(),
+            profile: profile.to_string(),
+            profile_label: String::new(),
+            model: String::new(),
+            model_label: String::new(),
+            model_candidates: Vec::new(),
+            shared_conflict: false,
+            instance: String::new(),
+            hit: true,
+            level: None,
+            charging: false,
+        };
+        // 高优先级通道替换卡片内容，但保留用户已选颜色；低优先级不覆盖。
+        let mut out = vec![make("gatt", "red")];
+        merge_channel_rows(&mut out, vec![make("rfcomm", "blue")]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].profile, "rfcomm");
+        assert_eq!(out[0].color, "red");
+        merge_channel_rows(&mut out, vec![make("bleadv", "green")]);
+        assert_eq!(out[0].profile, "rfcomm");
+        assert_eq!(out[0].color, "red");
+    }
+
+    #[test]
+    fn probe_unknown_honors_cancellation_before_dispatch() {
+        let cancel = AtomicBool::new(true);
+        let unknown = UnknownHid {
+            id: "CAFE:0001:ff00:0001".to_owned(),
+            vid: "CAFE".to_owned(),
+            pid: "0001".to_owned(),
+            usage_page: 0xFF00,
+            usage: 0x0001,
+            product: String::new(),
+            in_len: 0,
+            out_len: 0,
+            feat_len: 0,
+        };
+        let mut progress = Vec::new();
+        let result =
+            probe_unknown_with(&[], &unknown, &cancel, |done, total| progress.push((done, total)))
+                .unwrap();
+        assert!(!result.ok);
+        assert_eq!(result.text, "已取消自动探测");
+        assert_eq!(progress.len(), 1);
+        assert_eq!(progress[0].0, 0);
+        assert!(progress[0].1 > 0);
+    }
+
+    #[test]
+    fn target_snapshot_matches_instance_and_marks_offline_or_ambiguous() {
+        let (table, _) = profiles::load(&[]);
+        let model_table = models::load(&table);
+        let mk = |path: &str,
+                  vid: &str,
+                  pid: &str,
+                  instance: &str,
+                  usage_page: u16,
+                  usage: u16,
+                  in_len: u16,
+                  out_len: u16,
+                  product: &str| hid::HidInterfaceInfo {
+            dev: hid::HidDevice {
+                path: path.to_string(),
+                vid: vid.to_string(),
+                pid: pid.to_string(),
+                usage_page,
+                usage,
+                product: product.to_string(),
+                manufacturer: "Compx".to_string(),
+                is_bluetooth: false,
+                interface_no: Some(1),
+                collection_no: None,
+                instance: instance.to_string(),
+            },
+            in_len,
+            out_len,
+            feat_len: 0,
+        };
+        let instance_a = "7&2f1a9b3c&0&0000";
+        let instance_b = "7&9999abcd&0&0000";
+        let all = vec![
+            mk("p1", "373B", "10C9", instance_a, 0xFF02, 0x0002, 17, 17, "NK mouse NANO dongle"),
+            mk("p2", "373B", "10C9", instance_a, 0x0001, 0x0006, 8, 0, "NK mouse NANO dongle"),
+            mk("p3", "373B", "10C9", instance_b, 0xFF02, 0x0002, 17, 17, "Other dongle"),
+        ];
+        let dev = DeviceSpec {
+            id: "r1".to_string(),
+            label: "R1".to_string(),
+            vid: "373B".to_string(),
+            pid: "10C9".to_string(),
+            profile: "vxe-v3-nk".to_string(),
+            link: "2.4G".to_string(),
+            instance: instance_a.to_string(),
+            ..Default::default()
+        };
+        let snap = target_snapshot_from(&dev, &table, &model_table, all.clone());
+        assert!(snap.online);
+        assert_eq!(snap.resolved_instance, instance_a);
+        assert_eq!(snap.target_paths, vec!["p1".to_string(), "p2".to_string()]);
+        assert_eq!(snap.interfaces.len(), 2, "other receiver instance must be excluded");
+        assert!(snap.interfaces[0].matched);
+        assert!(!snap.interfaces[1].matched);
+        assert!(snap.interfaces[1].reason.contains("跳过"));
+        assert!(snap.profile_found);
+        assert_eq!(snap.profile_id, "vxe-v3-nk");
+        assert!(snap.candidates.iter().any(|c| c.id == "vxe-r1"));
+        assert!(snap.probe_interface.is_some());
+
+        let mut missing = dev.clone();
+        missing.instance = "8&00000000".to_string();
+        let off = target_snapshot_from(&missing, &table, &model_table, all.clone());
+        assert!(!off.online);
+        assert!(off.detail.contains("未找到配置实例"));
+        assert!(off.target_paths.is_empty());
+
+        let mut no_instance = dev.clone();
+        no_instance.instance.clear();
+        let ambiguous = target_snapshot_from(&no_instance, &table, &model_table, all.clone());
+        assert!(!ambiguous.online);
+        assert!(ambiguous.detail.contains("不同实例"));
+
+        let single = vec![all[0].clone()];
+        let unique = target_snapshot_from(&no_instance, &table, &model_table, single);
+        assert!(unique.online);
+        assert_eq!(unique.resolved_instance, instance_a);
     }
 }

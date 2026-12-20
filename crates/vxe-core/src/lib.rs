@@ -10,6 +10,7 @@ pub mod alert_queue;
 pub mod battery;
 pub mod config;
 pub mod events;
+pub mod library;
 pub mod refresh_policy;
 pub mod surface;
 pub mod theme_schedule;
@@ -19,6 +20,7 @@ pub mod ui_logic;
 /// 与 workspace 版本一致（`version.workspace = true`）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[cfg(test)]
 pub fn crate_name() -> &'static str {
     "vxe-core"
 }

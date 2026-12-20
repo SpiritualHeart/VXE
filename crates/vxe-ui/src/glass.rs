@@ -34,10 +34,7 @@ use rayon::prelude::*;
 use vxe_core::events::ThemeId;
 
 use crate::theme::Theme;
-use crate::wallpaper::{
-    WallpaperParams, fill_color, paint_contained_wallpaper, render_wallpaper,
-    render_wallpaper_from_scene,
-};
+use crate::wallpaper::{WallpaperParams, render_wallpaper};
 
 /// Bytes per RGBA pixel.
 const CH: usize = 4;
@@ -181,71 +178,7 @@ pub fn bake_window_raw(
     finish_window_backdrop(window_bg, theme, scale, params)
 }
 
-/// Bake a contained custom wallpaper over a softened copy of the same image.
-pub fn bake_auxiliary_window(
-    source: &RgbaImage,
-    theme: &Theme,
-    output: (u32, u32),
-    scale: f32,
-    params: BackgroundParams,
-) -> Arc<RenderImage> {
-    if !params.custom {
-        return bake_window(source, theme, output.0, output.1, scale, params);
-    }
-    let image = auxiliary_wallpaper(source, output, scale, params.wallpaper);
-    render_image(finish_window_backdrop(image, theme, scale, params))
-}
-
-fn auxiliary_wallpaper(
-    source: &RgbaImage,
-    (width, height): (u32, u32),
-    scale: f32,
-    params: WallpaperParams,
-) -> RgbaImage {
-    const FILL_SIGMA: f32 = 16.0;
-    let mut cover = render_wallpaper(
-        source,
-        width.max(1),
-        height.max(1),
-        WallpaperParams {
-            fill_dark: params.fill_dark,
-            ..WallpaperParams::builtin()
-        },
-    );
-    let fill = fill_color(params.fill_dark);
-    cover.pixels_mut().for_each(|pixel| {
-        if pixel.0[3] != 255 {
-            use image::Pixel as _;
-            let mut opaque = fill;
-            opaque.blend(pixel);
-            *pixel = opaque;
-        }
-    });
-    let mut backdrop = box_blur_fractional(cover, FILL_SIGMA * normalized_scale(scale));
-    paint_contained_wallpaper(&mut backdrop, source, params);
-    backdrop
-}
-
 /// Bake a centered cover crop from the main scene, at the destination resolution.
-pub fn bake_window_from_scene(
-    source: &RgbaImage,
-    theme: &Theme,
-    output: (u32, u32),
-    scene: (u32, u32),
-    main_scale: f32,
-    params: BackgroundParams,
-) -> Arc<RenderImage> {
-    let cover =
-        (output.0 as f32 / scene.0.max(1) as f32).max(output.1 as f32 / scene.1.max(1) as f32);
-    let image = render_wallpaper_from_scene(source, output, scene, params.wallpaper);
-    render_image(finish_window_backdrop(
-        image,
-        theme,
-        main_scale * cover,
-        params,
-    ))
-}
-
 fn finish_window_backdrop(
     mut window_bg: RgbaImage,
     theme: &Theme,
@@ -360,7 +293,7 @@ fn elapsed_ms(start: Instant) -> f64 {
 /// `RenderImage` stores BGRA frames, so swap R and B exactly like
 /// `gpui::decode_static_image` does. The bakes are fully opaque, so alpha
 /// interpretation does not matter.
-fn render_image(rgba: RgbaImage) -> Arc<RenderImage> {
+pub(crate) fn render_image(rgba: RgbaImage) -> Arc<RenderImage> {
     let (width, height) = rgba.dimensions();
     let mut raw = rgba.into_raw();
     for pixel in raw.as_chunks_mut::<CH>().0 {
@@ -1099,22 +1032,6 @@ mod tests {
             assert_eq!(image.dimensions(), (24, 16));
             assert!(image.pixels().all(|p| p.0[3] == 255));
         }
-    }
-
-    #[test]
-    fn tall_auxiliary_wallpaper_keeps_the_whole_image_and_fills_the_rest() {
-        let source = RgbaImage::from_fn(80, 40, |x, _| match x {
-            0..20 => Rgba([220, 30, 20, 255]),
-            20..60 => Rgba([70, 90, 100, 255]),
-            _ => Rgba([20, 40, 220, 255]),
-        });
-        let params = WallpaperParams::custom(1.0, 0.0, 0.0, 0.0, 0, true);
-        let out = auxiliary_wallpaper(&source, (40, 80), 1.0, params);
-        let left = out.get_pixel(4, 40).0;
-        let right = out.get_pixel(35, 40).0;
-        assert!(left[0] > 200 && right[2] > 200, "both image edges must fit");
-        assert_ne!(out.get_pixel(20, 0).0, [0, 0, 0, 255]);
-        assert!(out.pixels().all(|pixel| pixel.0[3] == 255));
     }
 
     #[test]

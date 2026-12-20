@@ -23,6 +23,8 @@ use windows::Win32::System::Power::{
 };
 use windows::core::{GUID, PCWSTR};
 
+use crate::util::ids_of;
+
 use crate::hid::enum_interface_paths;
 
 pub const PROFILE_ID: &str = "hidbatt";
@@ -42,18 +44,28 @@ pub struct HidBattDevice {
 }
 
 /// 已知以 HidBatt 上报电量的外设（VID, PID, 显示名）。
-const KNOWN: &[(&str, &str, &str)] = &[("3654", "4A55", "QCY H3 Pro 耳机")];
+pub const KNOWN: &[(&str, &str, &str)] = &[("3654", "4A55", "QCY H3 Pro 耳机")];
 
-/// 从设备接口路径里取 `vid_xxxx&pid_xxxx`（大小写不敏感）。
-fn ids_of(path: &str) -> Option<(String, String)> {
-    let lower = path.to_ascii_lowercase();
-    let vid_at = lower.find("vid_")? + 4;
-    let vid = lower.get(vid_at..vid_at + 4)?.to_ascii_uppercase();
-    let pid_at = lower.find("pid_")? + 4;
-    let pid = lower.get(pid_at..pid_at + 4)?.to_ascii_uppercase();
-    Some((vid, pid))
+/// 设备库用：把 [`KNOWN`] 导出为具名通用通道型号（HID 电池 IOCTL）。
+pub fn named_models() -> Vec<vxe_core::library::NamedChannelModel> {
+    use vxe_core::library::{DeviceKind, NamedChannelModel};
+    KNOWN
+        .iter()
+        .map(|(vid, pid, label)| {
+            NamedChannelModel::new(
+                format!("{label}（HID 电池）"),
+                "QCY",
+                DeviceKind::Headset,
+                "USB",
+                vec![format!("{vid}:{pid}")],
+                format!("{label} HidBatt 电池 IOCTL 耳机"),
+                PROFILE_ID,
+            )
+        })
+        .collect()
 }
 
+/// 从设备接口路径里取 `vid_xxxx&pid_xxxx`（大小写不敏感）。
 /// 容量 → 百分比；满容量为 0 时返回 `None`（除零且无意义）。
 fn level_from(capacity: u32, full: u32) -> Option<u8> {
     if full == 0 {
@@ -187,9 +199,61 @@ pub fn read_all() -> Vec<HidBattDevice> {
     out
 }
 
+/// 诊断用：只打开并查询目标电池设备接口路径（IOCTL 只读）。
+pub fn diagnose_target(addr: &str) -> crate::diag::TargetProbe {
+    use crate::diag::TargetProbe;
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return TargetProbe::offline("配置缺少电池设备接口路径（instance）");
+    }
+    let present = enum_interface_paths(&BATTERY_INTERFACE_GUID)
+        .into_iter()
+        .any(|path| path.eq_ignore_ascii_case(trimmed));
+    if !present {
+        return TargetProbe::offline(
+            "当前未枚举到配置的电池接口路径（设备离线/换口/实例变化；保守不测其他设备）",
+        );
+    }
+    let Some((vid, pid)) = ids_of(trimmed) else {
+        return TargetProbe::present(
+            Err("电池接口路径无法解析 VID/PID".to_string()),
+            "电池接口在场，但无法识别设备",
+        );
+    };
+    let Some((_, _, label)) = KNOWN.iter().find(|(v, p, _)| *v == vid && *p == pid) else {
+        return TargetProbe::present(
+            Err(format!("{vid}:{pid} 不在 HidBatt 已知设备表")),
+            "电池接口在场，但不在已支持的 HidBatt 通道",
+        );
+    };
+    let Some(handle) = open_battery(trimmed) else {
+        return TargetProbe::present(
+            Err("打开电池设备接口失败（CreateFileW 或 IOCTL_BATTERY_QUERY_TAG 失败）".to_string()),
+            format!("电池接口在场（{label}），但打开失败"),
+        );
+    };
+    let reading = query(handle);
+    // SAFETY: `handle` 由 `open_battery` 成功打开且只在这里关闭一次。
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
+    match reading {
+        Some((level, charging)) => TargetProbe::present(
+            Ok(Some((level, charging))),
+            format!(
+                "HidBatt IOCTL 查询成功：{label}（{vid}:{pid}）电量 {level}%，充电={}",
+                if charging { "是" } else { "否" }
+            ),
+        ),
+        None => TargetProbe::present(
+            Err("HidBatt IOCTL 查询失败（状态 IOCTL 错误、容量/满容量无效或超时）".to_string()),
+            format!("电池接口在场（{label}），但读取失败"),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{PROFILE_ID, ids_of, level_from};
+    use super::{PROFILE_ID, level_from};
+    use crate::util::ids_of;
 
     #[test]
     fn profile_id_matches_the_core_constant_contract() {

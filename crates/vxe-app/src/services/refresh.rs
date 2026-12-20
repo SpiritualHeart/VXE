@@ -31,7 +31,9 @@ use vxe_core::battery::{
 use vxe_core::config::{self, Store};
 use vxe_core::refresh_policy::{TrayLevelSource, level_for_source};
 use vxe_core::tray_icon::{IconStyle, Tier, quantize, render_neutral, render_style};
-use vxe_win::{bleadv, bt, gatt, hid, hidbatt, hidpp, passive, rfcomm, serial, wgi, xinput};
+use vxe_win::{
+    bleadv, bt, gatt, hid, hidbatt, hidpp, passive, rfcomm, serial, stdhid, wgi, xinput,
+};
 
 /// 非 profile 通道的一次性枚举结果。
 ///
@@ -46,6 +48,8 @@ struct ChannelLevels {
     /// USB 串口 / HID 电池：设备接口路径 → (电量, 充电)。
     serial: HashMap<String, (u8, bool)>,
     hidbatt: HashMap<String, (u8, bool)>,
+    /// 标准 HID 电池字段：设备接口路径 → (电量, 充电)。
+    stdhid: HashMap<String, (u8, bool)>,
     /// 罗技 HID++：路径#槽位 → (电量, 充电)。
     hidpp: HashMap<String, (u8, bool)>,
     /// GATT 电池服务：MAC → 电量。
@@ -106,6 +110,16 @@ impl ChannelLevels {
         } else {
             HashMap::new()
         };
+        let stdhid = if wants(stdhid::PROFILE_ID) {
+            by_addr(
+                stdhid::read_all()
+                    .into_iter()
+                    .map(|d| (d.addr, d.level, false))
+                    .collect(),
+            )
+        } else {
+            HashMap::new()
+        };
         let hidpp = if wants(hidpp::PROFILE_ID) {
             by_addr(
                 hidpp::read_all()
@@ -117,11 +131,9 @@ impl ChannelLevels {
             HashMap::new()
         };
         // 后台常驻组件：GATT 15 秒轮询、BLE 广播事件驱动、RFCOMM 60 秒轮询，
-        // 都不该放进刷新路径里现读。
-        gatt::start();
-        bleadv::start();
-        rfcomm::start();
+        // 都不该放进刷新路径里现读；也没有对应设备时不必拉起这些扫描线程。
         let gatt = if wants(gatt::PROFILE_ID) {
+            gatt::start();
             gatt::read_all()
                 .into_iter()
                 .map(|device| (device.addr, device.level))
@@ -130,6 +142,7 @@ impl ChannelLevels {
             HashMap::new()
         };
         let tws = if wants(bleadv::PROFILE_ID) {
+            bleadv::start();
             bleadv::read_all()
                 .into_iter()
                 .map(|(addr, _name, reading)| (addr, reading))
@@ -138,6 +151,7 @@ impl ChannelLevels {
             HashMap::new()
         };
         let rfcomm = if wants(rfcomm::PROFILE_ID) {
+            rfcomm::start();
             rfcomm::read_all()
                 .into_iter()
                 .map(|device| (device.addr, (device.level, device.channels)))
@@ -150,6 +164,7 @@ impl ChannelLevels {
             wgi,
             serial,
             hidbatt,
+            stdhid,
             hidpp,
             gatt,
             tws,
@@ -353,6 +368,7 @@ fn read_one(
     for (id, map) in [
         (serial::PROFILE_ID, &channels.serial),
         (hidbatt::PROFILE_ID, &channels.hidbatt),
+        (stdhid::PROFILE_ID, &channels.stdhid),
         (hidpp::PROFILE_ID, &channels.hidpp),
     ] {
         if dev.profile.eq_ignore_ascii_case(id) {

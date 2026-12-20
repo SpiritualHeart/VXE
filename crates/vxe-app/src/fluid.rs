@@ -5,7 +5,10 @@ use vxe_core::surface::SurfaceId;
 pub const MS: u64 = 720;
 
 pub fn panel(id: SurfaceId) -> bool {
-    matches!(id, SurfaceId::Add | SurfaceId::Inspector | SurfaceId::Bg)
+    matches!(
+        id,
+        SurfaceId::Add | SurfaceId::Library | SurfaceId::Inspector | SurfaceId::Bg
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -37,6 +40,7 @@ pub enum Capsule {
     Hero,
     Scan,
     Devices,
+    Library,
     Background,
     Inspector,
 }
@@ -47,6 +51,7 @@ impl Capsule {
             "hero-add" => Self::Hero,
             "summary-empty-add" => Self::Scan,
             "devices-empty-add" => Self::Devices,
+            "header-library" => Self::Library,
             "settings-open-bg" => Self::Background,
             _ => Self::Inspector,
         }
@@ -244,6 +249,7 @@ mod tests {
         let mut triggers = Triggers::default();
         for (id, key) in [
             (SurfaceId::Add, "hero-add"),
+            (SurfaceId::Library, "header-library"),
             (SurfaceId::Inspector, "cfg-a"),
             (SurfaceId::Bg, "settings-open-bg"),
         ] {
@@ -258,6 +264,25 @@ mod tests {
             assert_eq!(triggers.source(id), Some(bounds));
             triggers.release(id);
             assert!(triggers.available(key));
+        }
+    }
+
+    #[test]
+    fn trigger_keys_map_to_their_capsules_and_panels() {
+        assert_eq!(Capsule::from_key("header-add"), Capsule::Header);
+        assert_eq!(Capsule::from_key("header-library"), Capsule::Library);
+        assert_eq!(Capsule::from_key("settings-open-bg"), Capsule::Background);
+        assert_eq!(Capsule::from_key("cfg-a"), Capsule::Inspector);
+        for id in [
+            SurfaceId::Add,
+            SurfaceId::Library,
+            SurfaceId::Inspector,
+            SurfaceId::Bg,
+        ] {
+            assert!(panel(id), "{id:?}");
+        }
+        for id in [SurfaceId::Main, SurfaceId::Popup, SurfaceId::Tooltip, SurfaceId::Menu] {
+            assert!(!panel(id), "{id:?}");
         }
     }
 

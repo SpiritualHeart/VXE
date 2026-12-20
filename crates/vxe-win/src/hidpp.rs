@@ -47,6 +47,10 @@ const EXCHANGE_TIMEOUT_MS: u32 = 600;
 /// 这些机型不走标准 `0x1001`，而是 HID++ 1.0 寄存器读（HeadsetControl 的读法）。
 /// 曲线来自 G HUB 的电池模型与 battery-hub（MIT）实测数据。
 struct HeadsetCurve {
+    /// 型号显示名（同组共用一条电压曲线，多个 PID 合并成一条设备库条目）。
+    model: &'static str,
+    /// 额外搜索词（型号别名，如 G PRO 系列）。
+    aliases: &'static str,
     pid: u16,
     register: u8,
     offset: u8,
@@ -159,23 +163,52 @@ const G733_0B1F_CURVE: &[(i32, i32)] = &[
 
 const HEADSET_CURVES: &[HeadsetCurve] = &[
     // G633 / G933
-    HeadsetCurve { pid: 0x0A5C, register: 0x08, offset: 0x0A, points: G633_CURVE },
-    HeadsetCurve { pid: 0x0A89, register: 0x08, offset: 0x0A, points: G633_CURVE },
-    HeadsetCurve { pid: 0x0A5B, register: 0x08, offset: 0x0A, points: G633_CURVE },
-    HeadsetCurve { pid: 0x0A87, register: 0x08, offset: 0x0A, points: G633_CURVE },
+    HeadsetCurve { model: "G633 / G933", aliases: "", pid: 0x0A5C, register: 0x08, offset: 0x0A, points: G633_CURVE },
+    HeadsetCurve { model: "G633 / G933", aliases: "", pid: 0x0A89, register: 0x08, offset: 0x0A, points: G633_CURVE },
+    HeadsetCurve { model: "G633 / G933", aliases: "", pid: 0x0A5B, register: 0x08, offset: 0x0A, points: G633_CURVE },
+    HeadsetCurve { model: "G633 / G933", aliases: "", pid: 0x0A87, register: 0x08, offset: 0x0A, points: G633_CURVE },
     // G733（G HUB 电池模型）
-    HeadsetCurve { pid: 0x0AFE, register: 0x08, offset: 0x0A, points: G733_0AFE_CURVE },
-    HeadsetCurve { pid: 0x0AB5, register: 0x08, offset: 0x0A, points: G733_0AB5_CURVE },
-    HeadsetCurve { pid: 0x0B1F, register: 0x08, offset: 0x0A, points: G733_0B1F_CURVE },
+    HeadsetCurve { model: "G733", aliases: "", pid: 0x0AFE, register: 0x08, offset: 0x0A, points: G733_0AFE_CURVE },
+    HeadsetCurve { model: "G733", aliases: "", pid: 0x0AB5, register: 0x08, offset: 0x0A, points: G733_0AB5_CURVE },
+    HeadsetCurve { model: "G733", aliases: "", pid: 0x0B1F, register: 0x08, offset: 0x0A, points: G733_0B1F_CURVE },
     // G533 / G535 / G PRO 系列
-    HeadsetCurve { pid: 0x0A66, register: 0x07, offset: 0x01, points: G533_CURVE },
-    HeadsetCurve { pid: 0x0AC4, register: 0x05, offset: 0x0D, points: G535_CURVE },
-    HeadsetCurve { pid: 0x0AA7, register: 0x06, offset: 0x0D, points: GPRO_CURVE },
-    HeadsetCurve { pid: 0x0AAA, register: 0x06, offset: 0x0D, points: GPRO_CURVE },
-    HeadsetCurve { pid: 0x0ABA, register: 0x06, offset: 0x0D, points: GPRO_CURVE },
-    HeadsetCurve { pid: 0x0AFB, register: 0x06, offset: 0x0D, points: GPRO_CURVE },
-    HeadsetCurve { pid: 0x0AFC, register: 0x06, offset: 0x0D, points: GPRO_CURVE },
+    HeadsetCurve { model: "G533", aliases: "", pid: 0x0A66, register: 0x07, offset: 0x01, points: G533_CURVE },
+    HeadsetCurve { model: "G535", aliases: "", pid: 0x0AC4, register: 0x05, offset: 0x0D, points: G535_CURVE },
+    HeadsetCurve { model: "G PRO", aliases: "G PRO X G PRO X 2", pid: 0x0AA7, register: 0x06, offset: 0x0D, points: GPRO_CURVE },
+    HeadsetCurve { model: "G PRO", aliases: "G PRO X G PRO X 2", pid: 0x0AAA, register: 0x06, offset: 0x0D, points: GPRO_CURVE },
+    HeadsetCurve { model: "G PRO", aliases: "G PRO X G PRO X 2", pid: 0x0ABA, register: 0x06, offset: 0x0D, points: GPRO_CURVE },
+    HeadsetCurve { model: "G PRO", aliases: "G PRO X G PRO X 2", pid: 0x0AFB, register: 0x06, offset: 0x0D, points: GPRO_CURVE },
+    HeadsetCurve { model: "G PRO", aliases: "G PRO X G PRO X 2", pid: 0x0AFC, register: 0x06, offset: 0x0D, points: GPRO_CURVE },
 ];
+
+/// 设备库用：把 [`HEADSET_CURVES`] 按型号归组为具名通用通道型号（同组 PID 合一）。
+pub fn named_models() -> Vec<vxe_core::library::NamedChannelModel> {
+    use vxe_core::library::{DeviceKind, NamedChannelModel};
+    let mut out: Vec<NamedChannelModel> = Vec::new();
+    for curve in HEADSET_CURVES {
+        let id = format!("046D:{:04X}", curve.pid);
+        let label = format!("罗技 Logitech {} 耳机（HID++）", curve.model);
+        if let Some(existing) = out.iter_mut().find(|entry| entry.label == label) {
+            existing.ids.push(id);
+            continue;
+        }
+        let aliases = if curve.aliases.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", curve.aliases)
+        };
+        out.push(NamedChannelModel::new(
+            label,
+            "罗技 Logitech",
+            DeviceKind::Headset,
+            LINK,
+            vec![id],
+            format!("Logitech {} {}HID++ 电压曲线 耳机", curve.model, aliases),
+            PROFILE_ID,
+        ));
+    }
+    out
+}
 /// 接收器查询的跨进程互斥名。
 ///
 /// 接收器槽位是共享资源：G HUB 或另一个 VXE 实例同时在查会把命令和应答搅乱。
@@ -261,6 +294,9 @@ fn report_attempts(preference: Option<bool>) -> [bool; 2] {
 static REPORT_PREFERENCE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
 
 fn exchange(path: &str, request: &FrameRequest) -> Option<Vec<u8>> {
+    if crate::discover::scan_should_abort() {
+        return None;
+    }
     let preference = REPORT_PREFERENCE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -268,6 +304,9 @@ fn exchange(path: &str, request: &FrameRequest) -> Option<Vec<u8>> {
         .get(path)
         .copied();
     for long in report_attempts(preference) {
+        if crate::discover::scan_should_abort() {
+            return None;
+        }
         let frame = build_report(
             long,
             request.dev_idx,
@@ -276,8 +315,12 @@ fn exchange(path: &str, request: &FrameRequest) -> Option<Vec<u8>> {
             request.params,
         );
         if let Some(response) = hidpp_exchange(path, &frame, EXCHANGE_TIMEOUT_MS, long) {
-            lock(REPORT_PREFERENCE.get_or_init(|| Mutex::new(HashMap::new())))
-                .insert(path.to_string(), long);
+            let mut preferences = lock(REPORT_PREFERENCE.get_or_init(|| Mutex::new(HashMap::new())));
+            // Paths change when devices move ports; keep the table bounded.
+            if preferences.len() >= 64 && !preferences.contains_key(path) {
+                preferences.clear();
+            }
+            preferences.insert(path.to_string(), long);
             return Some(response);
         }
     }
@@ -487,6 +530,9 @@ fn voltage_level(mv: i32, points: &[(i32, i32)]) -> Option<u8> {
 
 /// 向一个槽位读电量；`None` 表示该槽位没有设备、不支持电量、或暂时打不通。
 fn read_slot(path: &str, dev_idx: u8) -> Option<(u8, bool)> {
+    if crate::discover::scan_should_abort() {
+        return None;
+    }
     let key = format!("{path}#{dev_idx}");
     if is_dead(&key) {
         return None;
@@ -553,14 +599,21 @@ fn read_slot(path: &str, dev_idx: u8) -> Option<(u8, bool)> {
                     .and_then(parse_voltage_mv)
                     .is_some()
                 });
-            lock(slots()).insert(
-                key.clone(),
-                SlotState {
-                    unified_index: unified,
-                    status_index: status,
-                    last: None,
-                },
-            );
+            {
+                let mut guard = lock(slots());
+                // Unplugged devices leave old path keys behind; cap the table.
+                if guard.len() >= 256 && !guard.contains_key(&key) {
+                    guard.clear();
+                }
+                guard.insert(
+                    key.clone(),
+                    SlotState {
+                        unified_index: unified,
+                        status_index: status,
+                        last: None,
+                    },
+                );
+            }
             if unified.is_none() && status.is_none() {
                 // 只报电压的设备不伪造百分比；确认只报电压的设备用长冷却避免反复探测，
                 // 没应答的只是暂时打不通，走常规两分钟退避。
@@ -629,6 +682,9 @@ fn read_slot(path: &str, dev_idx: u8) -> Option<(u8, bool)> {
 pub fn read_all() -> Vec<HidppDevice> {
     let mut out = Vec::new();
     for path in enum_interface_paths(&HID_INTERFACE_GUID) {
+        if crate::discover::scan_should_abort() {
+            break;
+        }
         if vid_of(&path).as_deref() != Some(LOGITECH_VID) {
             continue;
         }
@@ -641,6 +697,9 @@ pub fn read_all() -> Vec<HidppDevice> {
             continue;
         };
         for dev_idx in 1..=MAX_SLOT {
+            if crate::discover::scan_should_abort() {
+                break;
+            }
             let Some((level, charging)) = read_slot(&path, dev_idx) else {
                 continue;
             };
@@ -648,6 +707,67 @@ pub fn read_all() -> Vec<HidppDevice> {
         }
     }
     out
+}
+
+/// 诊断用：只查询目标路径的目标槽位（地址形如 `路径#槽位`）。
+pub fn diagnose_target(addr: &str) -> crate::diag::TargetProbe {
+    use crate::diag::TargetProbe;
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return TargetProbe::offline("配置缺少 HID++ 设备标识（instance 期望 路径#槽位）");
+    }
+    let Some((path, slot_text)) = trimmed.rsplit_once('#') else {
+        return TargetProbe::offline("HID++ 实例缺少槽位（期望 路径#槽位）");
+    };
+    let Ok(slot) = slot_text.parse::<u8>() else {
+        return TargetProbe::offline("HID++ 实例槽位不是有效数字");
+    };
+    let present = enum_interface_paths(&HID_INTERFACE_GUID)
+        .into_iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(path));
+    if !present {
+        return TargetProbe::offline(
+            "当前未枚举到配置的 HID 路径（接收器/设备离线或实例变化；保守不测其他路径）",
+        );
+    }
+    if vid_of(path).as_deref() != Some(LOGITECH_VID) {
+        return TargetProbe::present(
+            Err("接口 VID 不是罗技（046D），不属于 HID++ 通道".to_string()),
+            "HID 路径在场，但不是罗技设备",
+        );
+    }
+    let key = format!("{path}#{slot}");
+    clear_dead(&key);
+    let guard = if slot == DIRECT_DEVICE_INDEX {
+        None
+    } else {
+        match lock_receiver_query() {
+            Some(guard) => Some(guard),
+            None => {
+                return TargetProbe::present(
+                    Err("HID++ 接收器查询跨进程互斥被占用（G HUB 或其他程序正在查询）".to_string()),
+                    "目标路径在场，但未取得接收器查询互斥",
+                );
+            }
+        }
+    };
+    let reading = read_slot(path, slot);
+    drop(guard);
+    match reading {
+        Some((level, charging)) => TargetProbe::present(
+            Ok(Some((level, charging))),
+            format!(
+                "HID++ API 读取槽位 {slot} 成功：电量 {level}%，充电={}（仅查询目标槽位）",
+                if charging { "是" } else { "否" }
+            ),
+        ),
+        None => TargetProbe::present(
+            Err(format!(
+                "HID++ 槽位 {slot} 读取失败/无有效应答（设备未响应、错误应答或不支持电量特性；已忽略死端点缓存）"
+            )),
+            format!("HID++ 目标路径在场，但槽位 {slot} 本次未读到电量"),
+        ),
+    }
 }
 
 fn device_of(path: &str, dev_idx: u8, level: u8, charging: bool) -> HidppDevice {

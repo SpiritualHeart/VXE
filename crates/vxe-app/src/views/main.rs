@@ -21,6 +21,7 @@
 //! placeholder for the Step 5 page agents.
 
 mod gallery;
+mod minimal;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -34,7 +35,7 @@ use gpui::{
     AnyElement, App, Background, Bounds, BoxShadow, ClickEvent, Context, Corners, Div, Entity,
     FontWeight, Hsla, ImageSource, IntoElement, ObjectFit, Pixels, RenderImage, Rgba, SharedString,
     Subscription, Task, Window, canvas, div, img, linear_color_stop, linear_gradient, point, px,
-    size as gpui_size, solid_background, svg,
+    solid_background, svg,
 };
 use image::RgbaImage;
 use serde_json::{Map, Value};
@@ -56,7 +57,7 @@ use vxe_ui::motion::{
 use vxe_ui::primitives::PressExt;
 use vxe_ui::primitives::{
     ButtonSize, ControlStyle, HintTone, HoverHooks, OrbTone, PillButtonVariant, RingGaugeSpec,
-    RowSize, ScrollViewState, SegmentedOption, TextField, battery_orb, card_gradient, color_mix,
+    RowSize, ScrollViewState, SegmentedOption, TextField, battery_orb, color_mix,
     fold_section_with_progress, glass_card, hover_fade, icon_button_with_glyph, lerp_color,
     photo_card_orb, photo_card_surface, pill_button, ring_gauge, scroll_delta_px, scroll_view,
     segmented, segmented_with_progress, setting_row, stepper, stepper_with_width, text_field,
@@ -64,10 +65,7 @@ use vxe_ui::primitives::{
 };
 use vxe_ui::text::{FONT_BODY, FONT_MONO, FONT_NUM, TRACK_LOGO, TextSpec};
 use vxe_ui::tokens::Tokens;
-use vxe_ui::veil::{
-    self, RadiusRole, SHEEN_ALPHA, SkeletonBlock, SkeletonKind, VeilPage, VeilParams, VeilPhase,
-    VeilTimeline,
-};
+use vxe_ui::veil::{self, RefreshFx};
 
 use super::assets;
 use super::window_motion;
@@ -109,8 +107,10 @@ const GRID_GAP: f32 = 14.0;
 /// Vertical budget of the summary page outside the card region: top inset 8,
 /// hero 116, section head 20, status row 24 and the spacers between them.
 const SUMMARY_CHROME_H: f32 = 168.0 + 40.0;
-/// Photo-summary typography breakpoint (`@container (max-width: 175px)`).
-const PHOTO_COMPACT_BREAKPOINT: f32 = 175.0;
+/// Photo-card typography compact breakpoint (content box width): below this the
+/// power row and state chip are hidden. Calibrated so the 1× four-column devices
+/// card (193.5 wide → content 163.4) stays complete and still fits before hiding.
+const PHOTO_COMPACT_BREAKPOINT: f32 = 120.0;
 /// Delay before the scroll thumb hides again (`SCROLL_HIDE_DELAY_MS`).
 const SCROLL_HIDE_MS: u64 = 950;
 /// Post-drop FLIP settle duration (200 ms).
@@ -234,14 +234,25 @@ type GlassKey = (ThemeId, u32, u32, u32, u64);
 pub struct MainView {
     state: Entity<AppState>,
     textures: Option<GlassTextures>,
+    /// Theme the installed `textures` belong to; stays set while a size-only
+    /// re-bake keeps painting the previous texture stretched.
+    texture_theme: Option<ThemeId>,
     baked_theme: Option<ThemeId>,
     baked_scale: f32,
+    /// Last window DPI scale observed by render (drives work-area relayout).
+    observed_scale: f32,
     window_size: (f32, f32),
     background_revision: Option<u64>,
     custom_wallpaper: Option<std::sync::Arc<RgbaImage>>,
     /// Target-theme glass textures baked in the background during a theme
     /// reveal, keyed by `(theme, physical_w, physical_h, scale_bits, bg_revision)`.
     prebaked_glass: Option<(GlassKey, GlassTextures)>,
+    /// First-frame placeholder bake in flight (async glass bake dedupe key).
+    bake_pending: Option<GlassKey>,
+    /// Bumped per async bake; stale completions are ignored.
+    bake_generation: u64,
+    /// Auxiliary texture warm scheduled after the first frame.
+    panel_warm_scheduled: bool,
     /// Target-theme gallery card layers baked in the background during a reveal.
     prebaked_gallery: Option<gallery::PrebakedTiles>,
     photo_cards: Rc<HashMap<String, PhotoCardAppearance>>,
@@ -251,6 +262,8 @@ pub struct MainView {
     photo_load_task: Option<Task<()>>,
     photo_replay: Option<f64>,
     photo_editing: bool,
+    /// 设备页是否可承载设备库窗口；离开设备页或切到极简时由 true→false 收起设备库。
+    library_eligible: Option<bool>,
     fold_display: bool,
     fold_scale: bool,
     fold_popup_alert: bool,
@@ -295,6 +308,8 @@ pub struct MainView {
     rename_id: Option<String>,
     /// Shared single-line editor used by the inline rename fields.
     rename_field: Entity<TextField>,
+    /// Optional user-declared actual model in the diagnostics mode popover.
+    diag_model_field: Entity<TextField>,
     scroll_hide_task: Option<Task<()>>,
     /// Last laid-out bounds of the header theme button (logical window px).
     theme_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -302,14 +317,12 @@ pub struct MainView {
     photo_grid_hover: GridHover,
     /// Last laid-out bounds of the header refresh button (logical window px).
     refresh_button_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// Active refresh veil clock (`None` = no skeleton).
-    refresh_anim: Option<VeilTimeline>,
-    /// Circle origin of the active veil, veil-local design px.
-    refresh_origin: (f32, f32),
-    /// One 16 ms task is driving the veil and/or page transition frames.
+    /// Soft ripple ring texture (lazily generated once).
+    ripple_ring: Option<Arc<RenderImage>>,
+    /// One 16 ms task is driving refresh ripple/pulse/bump and page transitions.
     fx_ticker: bool,
-    /// Phase already logged by the ticker (evidence for the 550/220 timeline).
-    refresh_phase: VeilPhase,
+    /// The current frame still has refresh ripple/pulse/bump to animate.
+    anim_refresh: bool,
     /// Out-in page transition (`page-leave` 140 + `page-enter` 200).
     page_anim: Option<PageAnim>,
     /// Page currently shown; a change starts [`PageAnim`].
@@ -324,13 +337,15 @@ pub struct MainView {
     glider_anim: Option<GliderClock>,
     /// Active nav index as of the previous render.
     last_glider: Option<f32>,
-    /// `refreshing` as of the previous render (external refresh detection).
-    refresh_seen: bool,
     /// The first render already happened (skip the startup read).
     painted: bool,
     /// First baked, settled content frame rendered (the shell moves the window
     /// on-screen from its off-screen creation bounds once this flips).
     ready: Rc<Cell<bool>>,
+    /// Logical client size the shell actually placed (shared cell updated once
+    /// the native window is sized); before `ready` flips, a render whose
+    /// viewport differs from it is the transient creation viewport.
+    expected_viewport: Rc<Cell<(f32, f32)>>,
     /// Continuous animation ticker (orb ripples / header spin) is running.
     anim_ticker: bool,
     /// Current page shows battery orbs.
@@ -346,6 +361,10 @@ pub struct MainView {
     _state_observation: Subscription,
     _visibility_observation: Subscription,
     _gallery_keys: Subscription,
+    /// Last UI style rendered (drives the style-switch fade).
+    last_ui_style: Option<String>,
+    /// Start of the 180 ms style-switch fade-in.
+    style_fade_started: Option<Instant>,
 }
 
 impl MainView {
@@ -355,6 +374,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
         ready: Rc<Cell<bool>>,
+        expected_viewport: Rc<Cell<(f32, f32)>>,
     ) -> Self {
         let state_reset_revision = state.read(cx).settings_reset_revision;
         let snap = snapshot(state.read(cx));
@@ -398,6 +418,21 @@ impl MainView {
                         });
                     }
                 },
+                style,
+            )
+        });
+        let diag_field_view = weak_view.clone();
+        let diag_model_field = cx.new(|cx| {
+            text_field(
+                window,
+                cx,
+                "实际型号（可选，如 迈从 A7 V2）",
+                move |text, _window, cx| {
+                    if let Some(view) = diag_field_view.upgrade() {
+                        view.update(cx, |view, cx| view.set_diag_model_text(text, cx));
+                    }
+                },
+                |_, _, _| {},
                 style,
             )
         });
@@ -544,12 +579,17 @@ impl MainView {
         let view = Self {
             state,
             textures: None,
+            texture_theme: None,
             baked_theme: None,
             baked_scale: 0.0,
+            observed_scale: window.scale_factor(),
             window_size: (CANVAS_W * 0.8, CANVAS_H * 0.8),
             background_revision: None,
             custom_wallpaper: None,
             prebaked_glass: None,
+            bake_pending: None,
+            bake_generation: 0,
+            panel_warm_scheduled: false,
             prebaked_gallery: None,
             photo_cards: Rc::new(HashMap::new()),
             photo_revision: None,
@@ -558,6 +598,7 @@ impl MainView {
             photo_load_task: None,
             photo_replay: None,
             photo_editing: false,
+            library_eligible: None,
             fold_display: false,
             fold_scale: false,
             fold_popup_alert: false,
@@ -594,15 +635,15 @@ impl MainView {
             drag_source: None,
             rename_id: None,
             rename_field,
+            diag_model_field,
             scroll_hide_task: None,
             theme_button_bounds: Rc::new(Cell::new(None)),
             theme_toggle_motion: None,
             photo_grid_hover: GridHover::default(),
             refresh_button_bounds: Rc::new(Cell::new(None)),
-            refresh_anim: None,
-            refresh_origin: veil::fallback_origin(CANVAS_W - SIDEBAR_W),
+            ripple_ring: None,
             fx_ticker: false,
-            refresh_phase: VeilPhase::Idle,
+            anim_refresh: false,
             page_anim: None,
             last_kind: None,
             last_snap: None,
@@ -610,9 +651,9 @@ impl MainView {
             last_collapsed: None,
             glider_anim: None,
             last_glider: None,
-            refresh_seen: false,
             painted: false,
             ready,
+            expected_viewport,
             anim_ticker: false,
             anim_page_orbs: false,
             anim_spin: false,
@@ -622,6 +663,8 @@ impl MainView {
             _state_observation: observation,
             _visibility_observation: visibility_observation,
             _gallery_keys: gallery_keys,
+            last_ui_style: None,
+            style_fade_started: None,
         };
         println!(
             "[main] view theme={} page={} devices={} statuses={}",
@@ -662,17 +705,34 @@ impl MainView {
         }
         let physical_w = (width * scale).round().max(1.0) as u32;
         let physical_h = (height * scale).round().max(1.0) as u32;
+        self.bake_generation = self.bake_generation.wrapping_add(1);
+        self.bake_pending = None;
+        let generation = self.bake_generation;
         let app = self.state.read(cx);
-        if self.background_revision != Some(app.background_revision) {
-            self.custom_wallpaper = app.load_saved_background();
-            self.background_revision = Some(app.background_revision);
+        let app_revision = app.background_revision;
+        let cached = app.cached_saved_background();
+        let wallpaper_changed = self.background_revision != Some(app_revision);
+        self.background_revision = Some(app_revision);
+        let custom_arc = custom_source_after_revision(
+            wallpaper_changed,
+            cached.clone(),
+            self.custom_wallpaper.clone(),
+        );
+        self.custom_wallpaper = custom_arc.clone();
+        let has_saved = cached
+            .as_ref()
+            .map_or_else(|| app.has_saved_background(), |value| value.is_some());
+        let rotation = app.background_rotation();
+        let preview = app
+            .background_preview
+            .as_ref()
+            .map(|(source, _)| source.clone());
+        let (_, mut params) = app.background_layer(None, theme.is_dark(), (width, height));
+        if preview.is_none() {
+            params.custom = has_saved;
         }
-        let (custom, params) =
-            app.background_layer(self.custom_wallpaper.as_deref(), theme.is_dark(), (width, height));
-        // Only lightweight params on the UI thread; the built-in JPEG decode (or
-        // fallback) happens inside the background bake below.
-        let has_custom = custom.is_some();
-        let custom_arc = self.custom_wallpaper.clone();
+        let has_custom = preview.is_none() && has_saved;
+        let load_saved = has_custom && custom_arc.is_none();
         let key: GlassKey = (
             target,
             physical_w,
@@ -708,28 +768,84 @@ impl MainView {
             })
             .collect();
         let view = cx.entity();
+        let state = self.state.clone();
         cx.spawn(async move |_, cx| {
-            let (textures, tiles) = cx
+            let (textures, tiles, loaded_custom) = cx
                 .background_executor()
                 .spawn(async move {
-                    let source = match (has_custom, custom_arc) {
-                        (true, Some(arc)) => arc,
-                        _ => shared_wallpaper()
-                            .unwrap_or_else(|| std::sync::Arc::new(fallback_wallpaper(theme))),
+                    let source = if let Some(arc) = preview {
+                        arc
+                    } else if let Some(arc) = custom_arc {
+                        arc
+                    } else if has_custom {
+                        match AppState::decode_saved_background_file(rotation) {
+                            Some(arc) => arc,
+                            None => shared_wallpaper()
+                                .unwrap_or_else(|| std::sync::Arc::new(crate::views::fallback_wallpaper(*theme))),
+                        }
+                    } else {
+                        shared_wallpaper()
+                            .unwrap_or_else(|| std::sync::Arc::new(crate::views::fallback_wallpaper(*theme)))
                     };
+                    let loaded = load_saved.then(|| source.clone());
                     let textures =
                         glass::bake(&source, theme, physical_w, physical_h, scale, params);
                     let tiles =
                         gallery::prebake_tiles(cards, good, warn, band_colors, target, density);
-                    (textures, tiles)
+                    (textures, tiles, loaded)
                 })
                 .await;
-            let _ = view.update(cx, |view, _| {
+            let _ = view.update(cx, |view, cx| {
+                // A newer bake (theme hover, revision change) supersedes this one.
+                if view.bake_generation != generation
+                    || view.state.read(cx).background_revision != app_revision
+                {
+                    return;
+                }
+                if let Some(source) = loaded_custom {
+                    state.update(cx, |app, _| {
+                        app.adopt_saved_background(Some(source.clone()))
+                    });
+                    view.custom_wallpaper = Some(source);
+                }
                 view.prebaked_glass = Some((key, textures));
                 view.prebaked_gallery = Some((stamp, tiles));
             });
         })
         .detach();
+    }
+
+    /// Defer auxiliary texture warm to idle time after the first frame so it
+    /// does not compete with the main window's first paint.
+    fn schedule_panel_warm(&mut self, scale: f32, cx: &mut Context<Self>) {
+        if self.panel_warm_scheduled {
+            return;
+        }
+        self.panel_warm_scheduled = true;
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(240))
+                .await;
+            let _ = weak.update(cx, |view, cx| {
+                view.panel_warm_scheduled = false;
+                let reduce_motion = cx.reduce_motion();
+                let app = view.state.read(cx);
+                if app.background_preview.is_none() && !reduce_motion {
+                    app.panel_cache
+                        .warm(app, view.custom_wallpaper.clone(), scale, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Re-warm auxiliary panel textures after a popup/tooltip scale or row
+    /// setting changed (the cache keys no longer match).
+    pub(crate) fn request_panel_warm(&mut self, cx: &mut Context<Self>) {
+        let scale = self.baked_scale;
+        if scale > 0.0 {
+            self.schedule_panel_warm(scale, cx);
+        }
     }
 
     /// Whether the background pre-bake for `target` matches the current geometry.
@@ -748,7 +864,11 @@ impl MainView {
     }
 
     /// Bake the wallpaper / veil / card textures for the current window size.
-    fn bake(&mut self, theme: &'static Theme, window: &mut Window, app: &AppState, cx: &App) {
+    ///
+    /// A pre-baked hit installs synchronously; a miss first installs a cheap
+    /// solid-colour placeholder so the first frame can present, and bakes the
+    /// real glass textures plus custom wallpaper decode on a background thread.
+    fn bake(&mut self, theme: &'static Theme, window: &mut Window, cx: &mut Context<Self>) {
         let scale = window.scale_factor();
         let viewport = window.viewport_size();
         let mut width = f32::from(viewport.width);
@@ -759,9 +879,38 @@ impl MainView {
         }
         let physical_w = (width * scale).round().max(1.0) as u32;
         let physical_h = (height * scale).round().max(1.0) as u32;
-        if self.background_revision != Some(app.background_revision) {
-            self.custom_wallpaper = app.load_saved_background();
-            self.background_revision = Some(app.background_revision);
+        let state = self.state.clone();
+        let revision;
+        let cached_state;
+        let has_saved_file;
+        let rotation;
+        let mut params;
+        let preview;
+        {
+            let app = state.read(cx);
+            revision = app.background_revision;
+            cached_state = app.cached_saved_background();
+            has_saved_file = app.has_saved_background();
+            rotation = app.background_rotation();
+            preview = app
+                .background_preview
+                .as_ref()
+                .map(|(source, _)| source.clone());
+            (_, params) = app.background_layer(None, theme.is_dark(), (width, height));
+        }
+        let wallpaper_changed = self.background_revision != Some(revision);
+        self.background_revision = Some(revision);
+        let custom_arc = custom_source_after_revision(
+            wallpaper_changed,
+            cached_state.clone(),
+            self.custom_wallpaper.clone(),
+        );
+        self.custom_wallpaper = custom_arc.clone();
+        let has_saved = cached_state
+            .as_ref()
+            .map_or(has_saved_file, |value| value.is_some());
+        if preview.is_none() {
+            params.custom = has_saved;
         }
         let started = std::time::Instant::now();
         let prebaked_key: GlassKey = (
@@ -769,45 +918,128 @@ impl MainView {
             physical_w,
             physical_h,
             scale.to_bits(),
-            app.background_revision,
+            revision,
         );
-        // Hit: reuse the pre-baked textures without touching the wallpaper source
-        // (decoding the built-in JPEG here used to stall the UI thread).
+        // Same theme / DPI / wallpaper, only the window size changed: keep the
+        // previous texture stretched until the background bake finishes instead
+        // of flashing a solid placeholder.
+        let size_only = self.textures.is_some()
+            && self.texture_theme == Some(theme.id)
+            && self.baked_scale == scale
+            && !wallpaper_changed;
+        // Hit: reuse pre-baked or asynchronously completed textures.
+        let mut deferred = false;
+        let mut spawned = false;
+        let mut loaded_custom = None;
         let (textures, prebaked) = match self.prebaked_glass.take() {
-            Some((key, textures)) if key == prebaked_key => (textures, true),
+            Some((key, textures)) if key == prebaked_key => (Some(textures), true),
             _ => {
-                let (custom, params) = app.background_layer(
-                    self.custom_wallpaper.as_deref(),
-                    theme.is_dark(),
-                    (physical_w as f32 / scale, physical_h as f32 / scale),
-                );
-                let builtin = custom.is_none().then(shared_wallpaper).flatten();
-                let fallback;
-                let source = if let Some(source) = custom.or(builtin.as_deref()) {
-                    source
+                deferred = true;
+                if self.bake_pending != Some(prebaked_key) {
+                    spawned = true;
+                    self.bake_pending = Some(prebaked_key);
+                    self.bake_generation = self.bake_generation.wrapping_add(1);
+                    let generation = self.bake_generation;
+                    let custom_arc = custom_arc.clone();
+                    let preview_arc = preview.clone();
+                    let load_saved = preview_arc.is_none() && has_saved && custom_arc.is_none();
+                    let view = cx.entity();
+                    let state = state.clone();
+                    cx.spawn(async move |_, cx| {
+                        let (textures, loaded_custom) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let source = if let Some(arc) = preview_arc {
+                                    arc
+                                } else if let Some(arc) = custom_arc {
+                                    arc
+                                } else if has_saved {
+                                    match AppState::decode_saved_background_file(rotation) {
+                                        Some(arc) => arc,
+                                        None => shared_wallpaper().unwrap_or_else(|| {
+                                            std::sync::Arc::new(crate::views::fallback_wallpaper(*theme))
+                                        }),
+                                    }
+                                } else {
+                                    shared_wallpaper().unwrap_or_else(|| {
+                                        std::sync::Arc::new(crate::views::fallback_wallpaper(*theme))
+                                    })
+                                };
+                                let loaded = load_saved.then(|| source.clone());
+                                let textures = glass::bake(
+                                    &source,
+                                    theme,
+                                    physical_w,
+                                    physical_h,
+                                    scale,
+                                    params,
+                                );
+                                (textures, loaded)
+                            })
+                            .await;
+                        let _ = view.update(cx, |view, cx| {
+                            // A newer bake or wallpaper revision supersedes this one:
+                            // never install its wallpaper or cache result.
+                            if view.bake_generation != generation
+                                || view.state.read(cx).background_revision != revision
+                            {
+                                return;
+                            }
+                            view.bake_pending = None;
+                            if let Some(source) = loaded_custom {
+                                state.update(cx, |app, _| {
+                                    app.adopt_saved_background(Some(source.clone()))
+                                });
+                                view.custom_wallpaper = Some(source);
+                            }
+                            view.prebaked_glass = Some((prebaked_key, textures));
+                            view.baked_theme = None;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+                let textures = if size_only {
+                    None
                 } else {
-                    fallback = fallback_wallpaper(theme);
-                    &fallback
+                    Some(placeholder_glass(theme, physical_w, physical_h))
                 };
-                (
-                    glass::bake(source, theme, physical_w, physical_h, scale, params),
-                    false,
-                )
+                (textures, false)
             }
         };
+        let Some(textures) = textures else {
+            // Keep the old texture (and its size) stretched until the async
+            // bake completes; restore the theme gate so renders stay on it.
+            self.baked_theme = Some(theme.id);
+            if spawned {
+                println!(
+                    "[main] bake defer keep-old theme={} window={}x{} physical={}x{} scale={scale:.2}",
+                    theme.id, width, height, physical_w, physical_h
+                );
+            }
+            return;
+        };
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        if app.background_preview.is_none() && !cx.reduce_motion() {
-            app.panel_cache
-                .warm(app, self.custom_wallpaper.clone(), scale, cx);
+        if prebaked
+            && let Some(source) = cached_state.flatten()
+        {
+            loaded_custom = Some(source);
+        }
+        if let Some(source) = loaded_custom {
+            self.custom_wallpaper = Some(source);
+        }
+        if prebaked {
+            self.schedule_panel_warm(scale, cx);
         }
         if let Some(old) = self.textures.replace(textures) {
             super::retire_glass_images(window, [old.window_bg, old.card_bg]);
         }
+        self.texture_theme = Some(theme.id);
         self.baked_theme = Some(theme.id);
         self.baked_scale = scale;
         self.window_size = (width, height);
         println!(
-            "[main] bake theme={} window={}x{} physical={}x{} scale={scale:.2} ms={elapsed_ms:.1} prebaked={prebaked}",
+            "[main] bake theme={} window={}x{} physical={}x{} scale={scale:.2} ms={elapsed_ms:.1} prebaked={prebaked} deferred={deferred}",
             theme.id, width, height, physical_w, physical_h
         );
     }
@@ -859,16 +1091,37 @@ impl MainView {
         image
     }
 
+    fn set_diag_model_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.state.update(cx, |app, _| {
+            app.set_diag_actual_model(text);
+        });
+    }
+
+    fn open_diag(
+        &mut self,
+        device_id: String,
+        anchor: (f32, f32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opened = self.state.update(cx, |app, cx| {
+            let opened = app.open_diag_popover(&device_id, anchor);
+            if opened {
+                cx.notify();
+            }
+            opened
+        });
+        if opened {
+            self.diag_model_field
+                .update(cx, |field, cx| field.set_value(String::new(), window, cx));
+        }
+        cx.notify();
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let now = now_ms();
-        let busy = self.state.read(cx).refreshing
-            || self
-                .refresh_anim
-                .is_some_and(|timeline| timeline.active(now));
-        if busy {
+        if self.state.read(cx).refreshing {
             return;
         }
-        self.begin_veil(now, cx);
         // 手动刷新：清掉成功读数的最小间隔节流，立刻重新询问设备。
         vxe_win::hid::clear_read_throttle();
         let started = self.state.update(cx, |app, cx| {
@@ -880,36 +1133,6 @@ impl MainView {
             self.ensure_fx_ticker(cx);
         }
         cx.notify();
-    }
-
-    /// Start the veil clock at `now` with the header refresh button as origin.
-    fn begin_veil(&mut self, now: f64, cx: &mut Context<Self>) {
-        let (ui_scale, collapsed) = {
-            let app = self.state.read(cx);
-            (app.ui_scale(), app.sidebar_collapsed)
-        };
-        let metrics = Metrics::main(ui_scale);
-        self.refresh_origin = self
-            .refresh_button_bounds
-            .get()
-            .map(|bounds| {
-                let center_x = f32::from(bounds.origin.x + bounds.size.width / 2.0);
-                let center_y = f32::from(bounds.origin.y + bounds.size.height / 2.0);
-                let sidebar = metrics.s(if collapsed { SIDEBAR_MIN_W } else { SIDEBAR_W });
-                (
-                    (center_x - sidebar) / metrics.zoom,
-                    (center_y - metrics.s(HEADER_H)) / metrics.zoom,
-                )
-            })
-            .unwrap_or_else(|| {
-                let veil_w = CANVAS_W - if collapsed { SIDEBAR_MIN_W } else { SIDEBAR_W };
-                veil::fallback_origin(veil_w)
-            });
-        self.refresh_anim = Some(VeilTimeline::new(now));
-        println!(
-            "[main] refresh veil start origin=({:.1},{:.1})",
-            self.refresh_origin.0, self.refresh_origin.1
-        );
     }
 
     fn sync_photo_cards(&mut self, snap: &mut Snapshot, window: &Window, cx: &mut Context<Self>) {
@@ -1009,10 +1232,9 @@ impl MainView {
         snap.photo_cards = Some(display);
     }
 
-    /// One 16 ms task drives the veil and page-transition frames.
-    /// Whether the view needs 60 fps frames (orb ripples / header spin).
+    /// Whether the view needs 60 fps frames (orb ripples / header spin / refresh ripple).
     fn anim_wanted(&self) -> bool {
-        self.anim_page_orbs || self.anim_spin
+        self.anim_page_orbs || self.anim_spin || self.anim_refresh
     }
 
     fn schedule_scroll_hide(&mut self, cx: &mut Context<Self>) {
@@ -1055,31 +1277,15 @@ impl MainView {
                         // Post-drop FLIP settles expire after 200 ms.
                         view.flip_settles
                             .retain(|_, settle| now - settle.start_ms < FLIP_SETTLE_MS);
-                        let refreshing = view.state.read(cx).refreshing;
-                        if let Some(timeline) = &mut view.refresh_anim {
-                            if !refreshing && timeline.finish(now) {
-                                println!(
-                                    "[main] refresh veil data at +{:.0} ms",
-                                    now - timeline.started_ms
-                                );
-                            }
-                            let frame = timeline.frame(now);
-                            if frame.phase != view.refresh_phase {
-                                view.refresh_phase = frame.phase;
-                                println!(
-                                    "[main] refresh veil phase={:?} sweep={:.2} opacity={:.2} at +{:.0} ms",
-                                    frame.phase,
-                                    frame.sweep,
-                                    frame.opacity,
-                                    now - timeline.started_ms
-                                );
-                            }
-                            if !timeline.active(now) {
-                                view.refresh_anim = None;
-                                view.refresh_phase = VeilPhase::Idle;
-                            }
-                        }
-                        let mut active = view.refresh_anim.is_some()
+                        let (refreshing, age, finish) = view
+                            .state
+                            .read(cx)
+                            .refresh_clock(Instant::now());
+                        let refresh_active =
+                            veil::refresh_fx(refreshing, age, finish, false).active;
+                        let mut active = refresh_active
+                            || view.anim_refresh
+                            || view.anim_spin
                             || (!cx.reduce_motion() && view.photo_grid_hover.active(now));
                         if view.drag_source.is_some() && !cx.has_active_drag() {
                             view.drag_source = None;
@@ -1265,15 +1471,8 @@ impl MainView {
             self.state.update(cx, |app, cx| {
                 let mut fields = Map::new();
                 fields.insert("label".to_owned(), Value::String(label.clone()));
-                match app.store.update_device(&id, fields) {
-                    Ok(()) => {
-                        app.devices = app.store.devices().to_vec();
-                        if let Some(status) = app.statuses.iter_mut().find(|status| status.id == id)
-                        {
-                            status.label = label.clone();
-                        }
-                        println!("[main] rename {id} -> {label}");
-                    }
+                match app.save_device_fields(&id, fields) {
+                    Ok(()) => println!("[main] rename {id} -> {label}"),
                     Err(error) => eprintln!("[main] rename {id} failed: {error}"),
                 }
                 cx.notify();
@@ -1386,6 +1585,23 @@ impl MainView {
             return;
         };
         persist_store(&self.state, "ui_scale", serde_json::json!(value), cx);
+        cx.notify();
+    }
+
+    /// Drop the user-dragged main window size: the main window returns to the
+    /// size for the configured `ui_scale` and the settings stepper re-enables.
+    fn reset_main_window_size(&mut self, cx: &mut Context<Self>) {
+        self.pending_ui_scale = None;
+        let changed = self.state.update(cx, |app, cx| {
+            let changed = app.set_window_size("main", None);
+            if changed {
+                cx.notify();
+            }
+            changed
+        });
+        if changed {
+            crate::state::send_global_action(AppAction::MainScaleChanged);
+        }
         cx.notify();
     }
 
@@ -1515,6 +1731,7 @@ impl MainView {
             match app.store.remove_device(id) {
                 Ok(()) => {
                     app.devices = app.store.devices().to_vec();
+                    app.devices_revision = app.devices_revision.wrapping_add(1);
                     app.statuses.retain(|status| status.id != id);
                     app.card_revision = app.card_revision.wrapping_add(1);
                     println!("[main] device removed {id}");
@@ -1559,9 +1776,8 @@ impl MainView {
             let app = self.state.read(cx);
             (
                 app.page,
-                app.photo_cols,
                 app.sidebar_collapsed,
-                app.store.ui_scale(),
+                f64::from(app.ui_scale()),
                 visible_ids(&app.statuses, &display),
             )
         };
@@ -1594,8 +1810,8 @@ impl MainView {
         // FLIP: animate every shifted card/row from its old slot to the new one
         // over 200 ms.
         let after = visible_ids(&self.state.read(cx).statuses, &display);
-        if before.4 != after && matches!(before.0, MainPage::Devices | MainPage::Summary) {
-            let (page, photo_cols, collapsed, ui_scale, before_ids) = before;
+        if before.3 != after && matches!(before.0, MainPage::Devices | MainPage::Summary) {
+            let (page, collapsed, ui_scale, before_ids) = before;
             let metrics = Metrics::main(ui_scale as f32);
             let sidebar_w = if collapsed { SIDEBAR_MIN_W } else { SIDEBAR_W };
             let content_w = summary_content_width(self.window_size.0, metrics, sidebar_w);
@@ -1606,8 +1822,7 @@ impl MainView {
                         let page_h = page_height_design(win_h, metrics);
                         let available_h = (page_h - PHOTO_GRID_TOP - PHOTO_GRID_BOTTOM).max(120.0);
                         let cells = after.len().max(1) + 1;
-                        let geometry =
-                            photo_grid_geometry(photo_cols, content_w, available_h, cells);
+                        let geometry = photo_grid_geometry(content_w, available_h, cells);
                         let (col, row) = (index % geometry.cols, index / geometry.cols);
                         (
                             col as f32 * (geometry.card_w + GRID_GAP),
@@ -1686,7 +1901,12 @@ impl Render for MainView {
         let _render_probe = RenderProbe::new();
         let app = self.state.read(cx);
         let mut snap = snapshot(app);
+        let library_eligible = app.page == MainPage::Devices && snap.ui_style != "minimal";
         let reset_revision = app.settings_reset_revision;
+        if self.library_eligible == Some(true) && !library_eligible {
+            crate::state::send_global_action(AppAction::Hide(SurfaceId::Library));
+        }
+        self.library_eligible = Some(library_eligible);
         if self.settings_reset_seen != reset_revision {
             self.settings_reset_seen = reset_revision;
             self.pending_ui_scale = None;
@@ -1708,6 +1928,18 @@ impl Render for MainView {
                 field.update(cx, |field, cx| field.set_value(value.clone(), window, cx));
             }
         }
+        // A custom main window size disables the scale stepper: any pending
+        // (unsaved) scale change is dropped so the row shows the saved value.
+        if snap.custom_main_size && self.pending_ui_scale.is_some() {
+            self.pending_ui_scale = None;
+        }
+        if snap.ui_style == "minimal" {
+            if let Some(triggers) = cx.try_global::<Triggers>() {
+                snap.active_config = triggers.active.get(&SurfaceId::Inspector).cloned();
+            }
+            return self.render_minimal(window, cx, snap);
+        }
+        crate::views::minimal_style::sync_button_motion(false);
         let gallery_active = snap.page == MainPage::Summary && snap.ui_style == "gallery";
         if gallery_active || snap.page != MainPage::Settings {
             self.sync_photo_cards(&mut snap, window, cx);
@@ -1724,6 +1956,11 @@ impl Render for MainView {
         let theme = theme_static(snap.theme);
         let motion = window_motion::frame(self.state.read(cx), SurfaceId::Main);
         let metrics = window_motion::metrics(Metrics::main(snap.ui_scale), &motion);
+        let window_scale = window.scale_factor();
+        if (self.observed_scale - window_scale).abs() > f32::EPSILON {
+            self.observed_scale = window_scale;
+            crate::state::send_global_action(AppAction::MainScaleChanged);
+        }
         let tokens = theme.tokens();
         let style = ControlStyle::new(*theme, metrics);
 
@@ -1735,26 +1972,27 @@ impl Render for MainView {
             height = metrics.s(CANVAS_H);
         }
         // The first render can observe a transient default viewport before GPUI
-        // applies the off-screen creation bounds; wait for the settled size so
-        // the glass textures are baked for the real client area.
-        let expected_w = metrics.s(CANVAS_W);
-        let expected_h = metrics.s(CANVAS_H);
-        let settled = width >= expected_w * 0.5
-            && width <= expected_w * 1.5
-            && height >= expected_h * 0.5
-            && height <= expected_h * 1.5;
-        if !settled {
+        // applies the off-screen creation bounds; wait until the viewport is the
+        // size the shell placed so the glass textures are baked for the real
+        // client area. Later user resizes happen after `ready` is set.
+        let expected = self.expected_viewport.get();
+        if !self.ready.get()
+            && ((width - expected.0).abs() > 1.0 || (height - expected.1).abs() > 1.0)
+        {
             // Stay invisible until the real viewport is known; the shell keeps
             // this window off-screen until `ready` is set (no placeholder flash).
             return div().size_full();
         }
-        if self.baked_theme != Some(snap.theme)
+        // Theme / DPI / wallpaper changes bake immediately. A window-size
+        // change keeps the existing texture and lets paint_image stretch it
+        // into the live bounds (no re-bake or crop jump when the drag stops).
+        let non_size_change = self.baked_theme != Some(snap.theme)
             || self.baked_scale != window.scale_factor()
-            || self.window_size != (width, height)
-            || self.background_revision != Some(self.state.read(cx).background_revision)
-        {
-            let state = self.state.clone();
-            self.bake(theme, window, state.read(cx), cx);
+            || self.background_revision != Some(self.state.read(cx).background_revision);
+        if non_size_change {
+            self.bake(theme, window, cx);
+        } else if self.window_size != (width, height) {
+            self.window_size = (width, height);
         }
         let Some(textures) = self.textures.clone() else {
             return div().size_full();
@@ -1775,50 +2013,24 @@ impl Render for MainView {
             MainPage::Settings => false,
         };
 
-        // Refresh veil clock. External refreshes (periodic / menu action) only
-        // start the skeleton while this window is active, mirroring
-        // `onRefreshStarted`; the click path starts it
-        // directly from [`MainView::refresh`].
+        // Refresh effect (soft ripple) is driven purely by the global refresh
+        // clock so header clicks, RefreshNow from previews and periodic
+        // refreshes all animate every visible surface.
         let now = now_ms();
-        let freeze = self.state.read(cx).veil_freeze;
         let page_freeze = self.state.read(cx).page_freeze;
         let sidebar_freeze = self.state.read(cx).sidebar_freeze;
-        if freeze.is_none() {
-            if !self.painted {
-                self.painted = true;
-                self.refresh_seen = snap.refreshing;
-            } else {
-                if snap.refreshing
-                    && !self.refresh_seen
-                    && self.refresh_anim.is_none()
-                    && window.is_window_active()
-                {
-                    self.begin_veil(now, cx);
-                    self.ensure_fx_ticker(cx);
-                }
-                self.refresh_seen = snap.refreshing;
-            }
-            if let Some(timeline) = &mut self.refresh_anim {
-                if !snap.refreshing {
-                    timeline.finish(now);
-                }
-                if !timeline.active(now) {
-                    self.refresh_anim = None;
-                }
-            }
-        }
-        let veil_frame = match freeze {
-            Some(sweep) => Some(veil::VeilFrame {
-                phase: VeilPhase::Loading,
-                sweep,
-                opacity: 1.0,
-            }),
-            None => self.refresh_anim.map(|timeline| timeline.frame(now)),
-        };
-        let veil_visible = veil_frame.is_some_and(|frame| frame.phase != VeilPhase::Idle);
-        let veil_hides_page =
-            veil_visible && veil_frame.is_some_and(|frame| frame.phase == VeilPhase::Loading);
         let reduce_motion = cx.reduce_motion();
+        let (refreshing, refresh_age_ms, refresh_finish_age_ms) =
+            self.state.read(cx).refresh_clock(Instant::now());
+        let refresh_fx = veil::refresh_fx(
+            refreshing,
+            refresh_age_ms,
+            refresh_finish_age_ms,
+            reduce_motion,
+        );
+        self.anim_refresh = refresh_fx.active;
+        snap.refresh_fx = refresh_fx;
+        self.painted = true;
         let dark = snap.theme == ThemeId::Dark;
         let theme_toggle = self
             .theme_toggle_motion
@@ -1830,29 +2042,18 @@ impl Render for MainView {
             theme_toggle.sun_amount(now)
         };
         let theme_morph_active = !reduce_motion && theme_toggle.active(now);
-        let show_photo_tools = shows_photo_columns_toggle(snap.page);
+        let show_photo_tools = shows_photo_edit_toggle(snap.page);
         if !show_photo_tools {
             self.photo_grid_hover = GridHover::default();
         }
         let grid_scales =
             self.photo_grid_hover
                 .scales(if reduce_motion { f64::INFINITY } else { now });
-        let sheen_ms = if freeze.is_some() {
-            veil::SHEEN_PERIOD_MS / 2.0
-        } else {
-            self.refresh_anim
-                .map(|timeline| now - timeline.started_ms)
-                .unwrap_or(0.0)
-        };
         let spin_ms = refresh_started.map(|start| start.elapsed().as_secs_f32() * 1000.0);
         let spin_active = spin_ms.is_some_and(|ms| ms < 1330.0);
-        let spin_deg = if freeze.is_some() {
-            vxe_ui::motion::refresh_spin_rotation(650.0)
-        } else {
-            spin_ms
-                .map(vxe_ui::motion::refresh_spin_rotation)
-                .unwrap_or(0.0)
-        };
+        let spin_deg = spin_ms
+            .map(vxe_ui::motion::refresh_spin_rotation)
+            .unwrap_or(0.0);
         self.anim_spin = spin_active;
         if !self.anim_ticker && self.anim_wanted() && window.is_visible() {
             self.anim_ticker = true;
@@ -1884,7 +2085,9 @@ impl Render for MainView {
         }
 
         let texture = textures.window_bg.clone();
-        let window_size = self.window_size;
+        // Layout follows the live viewport; the texture keeps its baked pixels
+        // and paint_image stretches it into the new bounds.
+        let window_size = (width, height);
         let state = self.state.clone();
         let entity = cx.entity();
 
@@ -1900,7 +2103,6 @@ impl Render for MainView {
                 },
             });
         } else if self.painted
-            && freeze.is_none()
             && let (Some(previous), Some(previous_snap)) = (self.last_kind, self.last_snap.as_ref())
             && previous != kind
         {
@@ -1925,13 +2127,12 @@ impl Render for MainView {
             self.photo_replay = photo_replay_start(
                 kind,
                 self.page_anim.as_ref().map(|anim| anim.clock),
-                !gallery_active && !reduce_motion && page_freeze.is_none() && freeze.is_none(),
+                !gallery_active && !reduce_motion && page_freeze.is_none(),
             );
         }
         if self
             .photo_replay
             .is_some_and(|start| now >= start + PHOTO_ROTATE_MS)
-            || veil_hides_page
         {
             self.photo_replay = None;
         }
@@ -1968,7 +2169,7 @@ impl Render for MainView {
             SIDEBAR_W
         };
         let page_index = nav_index(snap.page);
-        if self.painted && freeze.is_none() {
+        if self.painted {
             if let Some(previous) = self.last_collapsed
                 && previous != snap.collapsed
             {
@@ -2014,7 +2215,7 @@ impl Render for MainView {
             .unwrap_or(page_index);
 
         let page_h = page_height_design(height, metrics);
-        if gallery_active && !veil_hides_page && window.is_visible() {
+        if gallery_active && window.is_visible() {
             // Only hand over the pre-bake once its stamp matches the CURRENT
             // theme; taking it every frame would discard it before the switch
             // and force a synchronous re-bake on the switch frame.
@@ -2061,7 +2262,7 @@ impl Render for MainView {
             } else {
                 visible_count + 1
             };
-            let geometry = photo_grid_geometry(snap.photo_cols, content_w, available_h, cells);
+            let geometry = photo_grid_geometry(content_w, available_h, cells);
             self.device_scroll.content_height = metrics.s(geometry.content_h);
             self.device_scroll.viewport_height = metrics.s(page_h - PHOTO_GRID_BOTTOM);
             self.device_scroll.clamp_offset();
@@ -2099,17 +2300,13 @@ impl Render for MainView {
             metrics,
             tokens,
             style,
-            &state,
             &entity,
             &self.theme_button_bounds,
             &self.refresh_button_bounds,
             sun_amount,
             grid_scales,
-            if reduce_motion && freeze.is_none() {
-                0.0
-            } else {
-                spin_deg
-            },
+            spin_deg,
+            (width / metrics.zoom - snap.sidebar_w - 44.0).max(0.0),
         );
         if snap.page == MainPage::Settings {
             let enabled = snap.hotkey_enabled;
@@ -2117,9 +2314,7 @@ impl Render for MainView {
                 .hotkey
                 .update(cx, |field, cx| field.set_disabled(!enabled, cx));
         }
-        let page: AnyElement = if veil_hides_page {
-            div().into_any_element()
-        } else {
+        let page: AnyElement = {
             let painted_snapshot = if matches!(page_stage, PageStage::Exit { .. }) {
                 self.page_anim.as_ref().map(|anim| anim.from.clone())
             } else {
@@ -2155,21 +2350,14 @@ impl Render for MainView {
                 PageStage::Done => body,
             }
         };
-        let veil_layer = veil_frame
-            .filter(|frame| frame.phase != VeilPhase::Idle)
-            .map(|frame| {
-                veil_layer(
-                    &snap,
-                    theme,
-                    metrics,
-                    tokens,
-                    &textures,
-                    window_size,
-                    frame,
-                    self.refresh_origin,
-                    sheen_ms,
-                )
-            });
+        let ripple_layer = (!reduce_motion && refresh_fx.active).then(|| {
+            let origin = main_refresh_origin(self.refresh_button_bounds.get(), width, metrics);
+            let image = self
+                .ripple_ring
+                .get_or_insert_with(veil::ripple_ring_texture)
+                .clone();
+            veil::ripple_layer(origin, metrics.zoom, refresh_fx.rings, image)
+        });
 
         let rim = Hsla::from(Rgba {
             r: 1.0,
@@ -2178,14 +2366,14 @@ impl Render for MainView {
             a: 0.14,
         });
 
-        // Interaction animations (sidebar width, rail glider, page/veil, drag)
+        // Interaction animations (sidebar width, rail glider, page/refresh, drag)
         // are clock-sampled; drive them from the compositor's animation frame so
         // cadence follows the display instead of drifting on 16 ms timers.
         if self.sidebar_anim.is_some()
             || self.glider_anim.is_some()
             || self.page_anim.is_some()
-            || self.refresh_anim.is_some()
-            || (self.anim_spin && !reduce_motion)
+            || self.anim_refresh
+            || self.anim_spin
             || theme_morph_active
             || self.drag_source.is_some()
             || !self.flip_settles.is_empty()
@@ -2193,19 +2381,38 @@ impl Render for MainView {
             window.request_animation_frame();
         }
 
+        let style_fade = self.style_fade_opacity(&snap.ui_style, cx);
+        self.diag_model_field
+            .update(cx, |field, cx| field.set_style(style, cx));
+        let diag_layer = {
+            let app = self.state.read(cx);
+            super::diag::render_layers(
+                &self.state,
+                &self.diag_model_field,
+                app,
+                theme,
+                tokens,
+                metrics,
+                window_size,
+            )
+        };
         window_motion::wrap(
             div()
                 .relative()
                 .size_full()
                 .overflow_hidden()
+                .opacity(style_fade)
                 .rounded(px(metrics.s(vxe_ui::metrics::MAIN_CORNER_RADIUS)))
                 .font_family(FONT_BODY)
-                .child(window_texture(
-                    texture,
-                    window_size,
-                    vxe_ui::metrics::MAIN_CORNER_RADIUS,
-                    metrics,
-                ))
+                .child(
+                    window_texture(
+                        texture,
+                        window_size,
+                        vxe_ui::metrics::MAIN_CORNER_RADIUS,
+                        metrics,
+                    )
+                    .into_any_element(),
+                )
                 .child(
                     div()
                         .relative()
@@ -2234,10 +2441,10 @@ impl Render for MainView {
                                         .pt(px(metrics.s(2.0)))
                                         .overflow_hidden()
                                         .child(page),
-                                )
-                                .when_some(veil_layer, |el, veil| el.child(veil)),
+                                ),
                         ),
                 )
+                .when_some(ripple_layer, |el, layer| el.child(layer))
                 .child(
                     div()
                         .absolute()
@@ -2248,7 +2455,8 @@ impl Render for MainView {
                         .shadow(vec![
                             BoxShadow::new(px(0.0), px(metrics.s(1.0)), rim).inset(),
                         ]),
-                ),
+                )
+                .when_some(diag_layer, |el, layer| el.child(layer)),
             &motion,
             metrics,
         )
@@ -2256,342 +2464,66 @@ impl Render for MainView {
 }
 
 // ---------------------------------------------------------------------------
-// Refresh veil
+// Refresh ripple
 // ---------------------------------------------------------------------------
 
-fn veil_page(page: MainPage) -> VeilPage {
-    match page {
-        MainPage::Summary => VeilPage::Summary,
-        MainPage::Devices => VeilPage::Devices,
-        MainPage::Settings => VeilPage::Settings,
-    }
+/// Header refresh-button centre in logical window pixels; falls back to the
+/// refresh action slot (right padding 24 + four 44 px buttons, center y 42).
+fn main_refresh_origin(bounds: Option<Bounds<Pixels>>, window_w: f32, metrics: Metrics) -> (f32, f32) {
+    bounds.map_or((window_w - metrics.s(142.0), metrics.s(42.0)), |b| {
+        (
+            f32::from(b.origin.x + b.size.width / 2.0),
+            f32::from(b.origin.y + b.size.height / 2.0),
+        )
+    })
 }
 
-fn radius_design(block: &SkeletonBlock, tokens: &Tokens) -> f32 {
-    match block.radius {
-        RadiusRole::Card => tokens.r_card(),
-        RadiusRole::Tile => tokens.r_tile(),
-        RadiusRole::Ctrl => tokens.r_ctrl(),
-        RadiusRole::Pill => block.w.min(block.h) / 2.0,
-    }
-}
-
-fn block_inside(block: &SkeletonBlock, surface: &SkeletonBlock) -> bool {
-    let cx = block.x + block.w / 2.0;
-    let cy = block.y + block.h / 2.0;
-    cx > surface.x && cx < surface.x + surface.w && cy > surface.y && cy < surface.y + surface.h
-}
-
-/// One skeleton card (or hero/wide card) with its contained blocks and sheen.
-fn skeleton_surface(
-    surface: &SkeletonBlock,
-    group: &[SkeletonBlock],
-    theme: &'static Theme,
+/// White highlight border + expanding pulse ring drawn over a photo card.
+fn refresh_card_overlay(
     metrics: Metrics,
     tokens: &'static Tokens,
-    textures: &GlassTextures,
-    window_size: (f32, f32),
-    sheen_ms: f64,
-) -> Div {
-    let radius = radius_design(surface, tokens);
-    let image = textures.card_bg.clone();
-    let (window_w, window_h) = window_size;
-    let corner = metrics.s(radius);
-    let glass = canvas(
-        move |_, _, _| (),
-        move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
-            if f32::from(bounds.size.width) <= 0.0 || f32::from(bounds.size.height) <= 0.0 {
-                return;
-            }
-            let image_bounds = Bounds {
-                origin: point(px(0.0), px(0.0)),
-                size: gpui_size(px(window_w.max(0.0)), px(window_h.max(0.0))),
-            };
-            let corners = Corners {
-                top_left: px(corner),
-                top_right: px(corner),
-                bottom_right: px(corner),
-                bottom_left: px(corner),
-            };
-            let _ = window.paint_image(bounds, image_bounds, corners, image, 0, false);
-        },
-    )
-    .absolute()
-    .inset_0();
-    let mut card = div()
-        .absolute()
-        .left(px(metrics.s(surface.x)))
-        .top(px(metrics.s(surface.y)))
-        .w(px(metrics.s(surface.w)))
-        .h(px(metrics.s(surface.h)))
-        .rounded(px(corner))
-        .border(px(metrics.s(1.0)))
-        .border_color(tokens.color("card-line"))
-        .overflow_hidden()
-        .child(glass)
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(px(corner))
-                .bg(card_gradient(theme)),
+    fx: &RefreshFx,
+) -> Option<Div> {
+    if fx.glow <= 0.001 && fx.pulse.is_none() {
+        return None;
+    }
+    let mut shadows = Vec::new();
+    if fx.glow > 0.001 {
+        shadows.push(
+            BoxShadow::new(px(0.0), px(0.0), Hsla::from(Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.45 * fx.glow }))
+                .spread_radius(px(metrics.s(1.5))),
         );
-    for block in group {
-        card = card.child(skeleton_block_element(
-            block,
-            (surface.x, surface.y),
-            metrics,
-            tokens,
-        ));
     }
-    // Sheen: the CSS triangular band (peak alpha 6 % of `--txt`) sweeping
-    // left → right in 1.35 s; split into two two-stop gradients at the peak.
-    let peak = veil::sheen_peak_x(surface.w, sheen_ms);
-    let half = veil::sheen_half_width(surface.w);
-    if peak + half > 0.0 && peak - half < surface.w {
-        let mut ink: Hsla = tokens.color("txt").into();
-        ink.a = SHEEN_ALPHA;
-        let mut clear = ink;
-        clear.a = 0.0;
-        let l0 = (peak - half).max(0.0);
-        let l1 = peak.min(surface.w);
-        if l1 > l0 {
-            card = card.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(metrics.s(l0)))
-                    .w(px(metrics.s(l1 - l0)))
-                    .bg(linear_gradient(
-                        90.0,
-                        linear_color_stop(clear, 0.0),
-                        linear_color_stop(ink, 1.0),
-                    )),
-            );
-        }
-        let r0 = peak.max(0.0);
-        let r1 = (peak + half).min(surface.w);
-        if r1 > r0 {
-            card = card.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(metrics.s(r0)))
-                    .w(px(metrics.s(r1 - r0)))
-                    .bg(linear_gradient(
-                        90.0,
-                        linear_color_stop(ink, 0.0),
-                        linear_color_stop(clear, 1.0),
-                    )),
-            );
-        }
+    if let Some((spread, alpha)) = fx.pulse {
+        shadows.push(
+            BoxShadow::new(px(0.0), px(0.0), Hsla::from(Rgba { r: 1.0, g: 1.0, b: 1.0, a: alpha }))
+                .spread_radius(px(metrics.s(spread))),
+        );
     }
-    card
-}
-
-/// Solid `--track` line / dot / chip / ring block. `origin` is the containing
-/// surface's top-left in skeleton coordinates (root-level blocks pass `(0, 0)`).
-fn skeleton_block_element(
-    block: &SkeletonBlock,
-    origin: (f32, f32),
-    metrics: Metrics,
-    tokens: &'static Tokens,
-) -> Div {
-    let radius = radius_design(block, tokens);
-    let base = div()
-        .absolute()
-        .left(px(metrics.s(block.x - origin.0)))
-        .top(px(metrics.s(block.y - origin.1)))
-        .w(px(metrics.s(block.w)))
-        .h(px(metrics.s(block.h)))
-        .rounded(px(metrics.s(radius)));
-    match block.kind {
-        SkeletonKind::Ring => base
-            .border(px(metrics.s(0.45 * radius)))
-            .border_color(tokens.color("track")),
-        _ => base.bg(tokens.color("track")),
-    }
-}
-
-/// The click-through-free backdrop cover: paint the window glass over the veil
-/// area outside the sweep circle so the skeleton is revealed only inside it.
-fn veil_cover(
-    radius_logical: f32,
-    origin: (f32, f32),
-    zoom: f32,
-    textures: &GlassTextures,
-    window_size: (f32, f32),
-) -> AnyElement {
-    let image = textures.window_bg.clone();
-    let (window_w, window_h) = window_size;
-    let cx = origin.0 * zoom;
-    let cy = origin.1 * zoom;
-    let radius = radius_logical.max(0.0);
-    canvas(
-        move |_, _, _| (),
-        move |bounds: Bounds<Pixels>, _, window: &mut Window, _: &mut App| {
-            let w = f32::from(bounds.size.width);
-            let h = f32::from(bounds.size.height);
-            if w <= 0.0 || h <= 0.0 {
-                return;
-            }
-            let scale = window.scale_factor().max(0.01);
-            let image_bounds = Bounds {
-                origin: point(px(0.0), px(0.0)),
-                size: gpui_size(px(window_w.max(0.0)), px(window_h.max(0.0))),
-            };
-            let row_h = 1.0 / scale;
-            let rows = (h / row_h).ceil().max(1.0) as u32;
-            for row in 0..rows {
-                let y0 = row as f32 * row_h;
-                let y1 = ((row + 1) as f32 * row_h).min(h);
-                // Use the band edge nearest the circle center: never covers
-                // inside the circle (leaves at most a 1 px skeleton sliver).
-                let near = if cy < y0 {
-                    y0
-                } else if cy > y1 {
-                    y1
-                } else {
-                    cy
-                };
-                let dy = near - cy;
-                let hw = if dy.abs() >= radius {
-                    0.0
-                } else {
-                    (radius * radius - dy * dy).max(0.0).sqrt()
-                };
-                let left_end = (cx - hw).clamp(0.0, w);
-                let right_start = (cx + hw).clamp(0.0, w);
-                if left_end > 0.0 {
-                    let strip = Bounds {
-                        origin: point(bounds.origin.x, bounds.origin.y + px(y0)),
-                        size: gpui_size(px((left_end + 0.5).min(w)), px(y1 - y0)),
-                    };
-                    let _ = window.paint_image(
-                        strip,
-                        image_bounds,
-                        Corners::default(),
-                        image.clone(),
-                        0,
-                        false,
-                    );
-                }
-                if right_start < w {
-                    let start = (right_start - 0.5).max(0.0);
-                    let strip = Bounds {
-                        origin: point(bounds.origin.x + px(start), bounds.origin.y + px(y0)),
-                        size: gpui_size(px(w - start), px(y1 - y0)),
-                    };
-                    let _ = window.paint_image(
-                        strip,
-                        image_bounds,
-                        Corners::default(),
-                        image.clone(),
-                        0,
-                        false,
-                    );
-                }
-            }
-        },
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .rounded(px(metrics.s(tokens.r_panel())))
+            .border(px(metrics.s(1.0)))
+            .border_color(Hsla::from(Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.85 * fx.glow,
+            }))
+            .shadow(shadows),
     )
-    .absolute()
-    .inset_0()
-    .into_any_element()
 }
 
-/// Veil overlay: skeleton + circle reveal, positioned over the content host.
-#[allow(clippy::too_many_arguments)]
-fn veil_layer(
-    snap: &Snapshot,
-    theme: &'static Theme,
-    metrics: Metrics,
-    tokens: &'static Tokens,
-    textures: &GlassTextures,
-    window_size: (f32, f32),
-    frame: veil::VeilFrame,
-    origin: (f32, f32),
-    sheen_ms: f64,
-) -> Div {
-    let display = if snap.page == MainPage::Devices {
-        &snap.display_devices
-    } else {
-        &snap.display_summary
-    };
-    let present = page_counts(&snap.statuses, display).0;
-    let page = veil_page(snap.page);
-    let params = VeilParams {
-        page,
-        cols: snap.photo_cols,
-        count: veil::refresh_count(page, present),
-    };
-    let blocks = veil::skeleton_blocks(params);
-    let mut skeleton = div()
-        .absolute()
-        .left(px(metrics.s(veil::content_left(snap.collapsed))))
-        .top(px(metrics.s(veil::VEIL_CONTENT_TOP)))
-        .w(px(metrics.s(veil::VEIL_CONTENT_W)))
-        .h(px(metrics.s(veil::VEIL_CONTENT_H)))
-        .overflow_hidden();
-    let mut index = 0;
-    while index < blocks.len() {
-        let block = blocks[index];
-        if block.kind == SkeletonKind::Surface {
-            let mut next = index + 1;
-            let mut group = Vec::new();
-            while next < blocks.len()
-                && blocks[next].kind != SkeletonKind::Surface
-                && block_inside(&blocks[next], &block)
-            {
-                group.push(blocks[next]);
-                next += 1;
-            }
-            skeleton = skeleton.child(skeleton_surface(
-                &block,
-                &group,
-                theme,
-                metrics,
-                tokens,
-                textures,
-                window_size,
-                sheen_ms,
-            ));
-            index = next;
-        } else {
-            skeleton = skeleton.child(skeleton_block_element(&block, (0.0, 0.0), metrics, tokens));
-            index += 1;
-        }
-    }
-    let sidebar = if snap.collapsed {
-        SIDEBAR_MIN_W
-    } else {
-        SIDEBAR_W
-    };
-    let veil_w = CANVAS_W - sidebar;
-    let veil_h = CANVAS_H - HEADER_H;
-    let max_radius = veil::veil_max_radius(origin, veil_w, veil_h);
-    let mut root = div()
-        .absolute()
-        .left_0()
-        .top(px(metrics.s(HEADER_H)))
-        .right_0()
-        .bottom_0()
-        .overflow_hidden();
-    if frame.phase == VeilPhase::Leaving {
-        root = root.opacity(frame.opacity);
-    }
-    root = root.child(skeleton);
-    if frame.phase == VeilPhase::Loading && frame.sweep < 0.999 {
-        root = root.child(veil_cover(
-            max_radius * frame.sweep * metrics.zoom,
-            origin,
-            metrics.zoom,
-            textures,
-            window_size,
-        ));
-    }
-    root
+/// Mix a battery-number colour toward the accent and lift it by up to 2 px
+/// while the post-refresh bump plays (weight 0..1).
+pub(super) fn bumped_pct_color(base: Hsla, accent: Hsla, weight: f32) -> Hsla {
+    if weight <= 0.0 { base } else { color_mix(accent, base, weight) }
+}
+
+pub(super) fn bump_lift(weight: f32) -> f32 {
+    -2.0 * weight
 }
 
 // ---------------------------------------------------------------------------
@@ -2606,6 +2538,7 @@ struct Snapshot {
     photo_replay: Option<f64>,
     photo_editing: bool,
     active_config: Option<String>,
+    refresh_fx: RefreshFx,
 }
 
 impl std::ops::Deref for Snapshot {
@@ -2619,7 +2552,6 @@ impl std::ops::Deref for Snapshot {
 struct SnapshotData {
     theme: ThemeId,
     page: MainPage,
-    photo_cols: u8,
     collapsed: bool,
     refreshing: bool,
     last_refresh: Option<String>,
@@ -2630,6 +2562,11 @@ struct SnapshotData {
     band_colors: logic::BandColors,
     refresh_seconds: u64,
     ui_scale: f32,
+    /// User-configured `ui_scale` shown in settings (before screen-fit cap).
+    ui_scale_saved: f32,
+    /// The main window has a user-dragged size in `window_sizes.main`.
+    custom_main_size: bool,
+    scale_preview: Option<SurfaceId>,
     display_summary: String,
     display_devices: String,
     notify_low: bool,
@@ -2663,10 +2600,15 @@ struct SnapshotData {
 }
 
 fn snapshot(state: &AppState) -> Snapshot {
+    let ui_style = crate::views::minimal_style::store_ui_style(&state.store).to_owned();
+    let page = if ui_style == "minimal" && state.page == MainPage::Devices {
+        MainPage::Summary
+    } else {
+        state.page
+    };
     let data = SnapshotData {
         theme: state.theme,
-        page: state.page,
-        photo_cols: state.photo_cols,
+        page,
         collapsed: state.sidebar_collapsed,
         refreshing: state.refreshing,
         last_refresh: state.last_refresh.clone(),
@@ -2679,6 +2621,9 @@ fn snapshot(state: &AppState) -> Snapshot {
         ),
         refresh_seconds: state.store.refresh_seconds(),
         ui_scale: state.ui_scale(),
+        ui_scale_saved: state.configured_ui_scale(),
+        custom_main_size: state.custom_main_size(),
+        scale_preview: state.scale_preview,
         display_summary: state
             .store
             .get("display_summary")
@@ -2719,12 +2664,7 @@ fn snapshot(state: &AppState) -> Snapshot {
             .and_then(|value| value.as_str())
             .unwrap_or("ctrl+alt+d")
             .to_owned(),
-        ui_style: if state.store.get("summary_gallery").and_then(Value::as_bool) == Some(true) {
-            "gallery"
-        } else {
-            "photo"
-        }
-        .to_owned(),
+        ui_style,
         theme_mode: match state.store.theme_mode() {
             vxe_core::config::ThemeMode::System => "system",
             vxe_core::config::ThemeMode::Schedule => "schedule",
@@ -2800,6 +2740,7 @@ fn snapshot(state: &AppState) -> Snapshot {
         photo_replay: None,
         photo_editing: false,
         active_config: None,
+        refresh_fx: RefreshFx::default(),
     }
 }
 
@@ -3107,7 +3048,7 @@ fn sidebar(
     let quit = div()
         .id("sidebar-quit")
         .absolute()
-        .top(px(metrics.s(662.0)))
+        .bottom(px(metrics.s(16.0)))
         .left(px(metrics.s(if collapsed { 8.0 } else { 14.0 })))
         .w(px(metrics.s(if collapsed { 44.0 } else { 152.0 })))
         .h(px(metrics.s(42.0)))
@@ -3178,13 +3119,13 @@ fn header(
     metrics: Metrics,
     tokens: &'static Tokens,
     style: ControlStyle,
-    state: &Entity<AppState>,
     view: &Entity<MainView>,
     theme_button_bounds: &Rc<Cell<Option<Bounds<Pixels>>>>,
     refresh_button_bounds: &Rc<Cell<Option<Bounds<Pixels>>>>,
     sun_amount: f32,
     grid_scales: [f32; 9],
     spin_deg: f32,
+    content_w: f32,
 ) -> Div {
     let ink: Hsla = tokens.ink().into();
     let ink2: Hsla = tokens.ink2().into();
@@ -3203,19 +3144,20 @@ fn header(
     let subtitle = match snap.page {
         MainPage::Summary => format!("{} · {} 台设备", date_line_today(), present),
         MainPage::Devices => {
-            format!("{present} 台设备{offline_hint} · 网格按钮可编辑卡片，右侧可选每行张数")
+            format!("{present} 台设备{offline_hint} · 点击“修改卡片”编辑网格")
         }
         MainPage::Settings => "刷新频率、颜色阈值与启动项".to_owned(),
     };
     let show_add = snap.page != MainPage::Settings;
-    let show_cols = shows_photo_columns_toggle(snap.page);
+    let show_grid_edit = shows_photo_edit_toggle(snap.page);
+    let compact_add = content_w < 570.0;
     let theme_bounds_prepaint = theme_button_bounds.clone();
     let theme_bounds_click = theme_button_bounds.clone();
     let refresh_bounds_prepaint = refresh_button_bounds.clone();
-    let cols_state = state.clone();
     let edit_view = view.clone();
     let refresh_view = view.clone();
 
+    let show_library = snap.page == MainPage::Devices && snap.ui_style != "minimal";
     let actions = div()
         .occlude()
         .absolute()
@@ -3225,7 +3167,11 @@ fn header(
         .items_center()
         .gap(style.px(4.0))
         .when(show_add, move |el| {
-            el.child(Triggers::wrap("header-add", cta_button(style)))
+            el.child(if show_library {
+                Triggers::wrap("header-library", cta_button(style, compact_add, true))
+            } else {
+                Triggers::wrap("header-add", cta_button(style, compact_add, false))
+            })
         })
         .child(
             div()
@@ -3336,16 +3282,18 @@ fn header(
                 .w_full()
                 .flex()
                 .items_center()
-                .child(
-                    text_el(
-                        subtitle,
-                        TextSpec::new(FONT_BODY, 17.0, FontWeight::NORMAL).scaled(metrics),
-                        ink2,
+                .when(content_w >= 570.0, |el| {
+                    el.child(
+                        text_el(
+                            subtitle,
+                            TextSpec::new(FONT_BODY, 17.0, FontWeight::NORMAL).scaled(metrics),
+                            ink2,
+                        )
+                        .truncate(),
                     )
-                    .truncate(),
-                ),
+                }),
         )
-        .when(show_cols, |el| {
+        .when(show_grid_edit, |el| {
             el.child(
                 div()
                     .absolute()
@@ -3357,14 +3305,6 @@ fn header(
                         style,
                         edit_view,
                     )),
-            )
-            .child(
-                div()
-                    .occlude()
-                    .absolute()
-                    .left(style.px(120.0))
-                    .top(style.px(31.0))
-                    .child(photo_columns_toggle(snap.photo_cols, style, &cols_state)),
             )
         })
         .child(actions)
@@ -3394,16 +3334,19 @@ fn photo_grid_button(
             .id("header-photo-edit")
             .occlude()
             .relative()
-            .size(style.px(34.0))
+            .flex_none()
             .flex()
             .items_center()
-            .justify_center()
+            .gap(style.px(5.0))
+            .h(style.px(34.0))
+            .pl(style.px(7.0))
+            .pr(style.px(10.0))
             .rounded(style.px(10.0))
             .border(style.px(1.0))
             .border_color(if editing {
                 Hsla::default()
             } else {
-                style.color("ctrl-line").opacity(progress)
+                style.color("ctrl-line")
             })
             .when(editing, |el| {
                 el.bg(accent).shadow(vec![
@@ -3412,17 +3355,16 @@ fn photo_grid_button(
                         .spread_radius(style.px(-6.0)),
                 ])
             })
-            .when(!editing && progress > 0.0, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(style.px(10.0))
-                        .bg(style.background("ctrl-bg", "card-hi"))
-                        .opacity(progress),
-                )
+            .when(!editing, |el| {
+                el.bg(style.background("ctrl-bg", "card-hi"))
+                    .shadow(style.shadows("ctrl-shadow"))
             })
             .child(photo_grid_icon(style.metrics.s(22.0), scales, color))
+            .child(text_el(
+                "修改卡片",
+                TextSpec::new(FONT_BODY, 13.0, FontWeight::SEMIBOLD).scaled(style.metrics),
+                color,
+            ))
             .on_click(move |_, _, cx| {
                 view.update(cx, |view, cx| {
                     view.photo_editing = !view.photo_editing;
@@ -3452,7 +3394,7 @@ pub(super) fn capsule_fill(tokens: &Tokens, capsule: crate::fluid::Capsule) -> B
         Scan | Devices => solid_background(tokens.accent()),
         Inspector => solid_background(tokens.color("card")),
         Background => gradient_bg(tokens, "ctrl-bg", tokens.color("card-hi")),
-        Header | Hero => gradient_bg(tokens, "cta-bg", tokens.color("card-hi")),
+        Header | Library | Hero => gradient_bg(tokens, "cta-bg", tokens.color("card-hi")),
     }
 }
 
@@ -3465,25 +3407,41 @@ pub(super) fn capsule_label(tokens: &Tokens, capsule: crate::fluid::Capsule, hei
         .justify_center()
         .font_family(FONT_BODY);
     match capsule {
-        Header | Hero => {
+        Header | Library | Hero => {
             let m = Metrics {
                 zoom: height / 44.,
                 ..Metrics::default()
             };
             let fg: Hsla = tokens.color("cta-fg").into();
             let header = capsule == Header;
+            let library = capsule == Library;
             row.gap(px(m.s(12.)))
-                .when(header, |el| el.pb(px(m.s(2.))))
-                .child(if header {
+                .when(header || library, |el| el.pb(px(m.s(2.))))
+                .child(if library {
+                    div()
+                        .relative()
+                        .top(px(-0.5))
+                        .child(line_icon_with_stroke(
+                            LineIconName::ProcessList,
+                            m.s(18.),
+                            m.s(2.),
+                            fg,
+                        ))
+                        .into_any_element()
+                } else if header {
                     line_icon_with_stroke(LineIconName::Plus, m.s(18.), m.s(2.), fg)
                         .into_any_element()
                 } else {
                     line_icon(LineIconName::Plus, m.s(18.), fg).into_any_element()
                 })
                 .child(text_el(
-                    "添加设备",
-                    TextSpec::new(FONT_BODY, if header { 20. } else { 18. }, FontWeight::BOLD)
-                        .scaled(m),
+                    if library { "设备列表" } else { "添加设备" },
+                    TextSpec::new(
+                        FONT_BODY,
+                        if header || library { 20. } else { 18. },
+                        FontWeight::BOLD,
+                    )
+                    .scaled(m),
                     fg,
                 ))
         }
@@ -3523,19 +3481,41 @@ pub(super) fn capsule_label(tokens: &Tokens, capsule: crate::fluid::Capsule, hei
     }
 }
 
-fn cta_button(style: ControlStyle) -> impl IntoElement {
+fn cta_button(style: ControlStyle, compact: bool, library: bool) -> impl IntoElement {
     let fg = style.color("cta-fg");
     let metrics = style.metrics;
     let parts = vxe_ui::primitives::PressParts::default();
+    let key = if library {
+        "header-library"
+    } else {
+        "header-add"
+    };
+    let icon = if library {
+        div()
+            .relative()
+            .top(px(-0.5))
+            .child(line_icon_with_stroke(
+                LineIconName::ProcessList,
+                metrics.s(18.),
+                metrics.s(2.),
+                fg,
+            ))
+            .into_any_element()
+    } else {
+        line_icon_with_stroke(LineIconName::Plus, metrics.s(18.), metrics.s(2.), fg)
+            .into_any_element()
+    };
     let button = div()
-        .id("header-add")
+        .id(key)
         .relative()
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .gap(style.px(12.0))
-        .w(style.px(142.0))
+        .when(compact, |el| el.w(style.px(44.0)))
+        .when(!compact, |el| {
+            el.gap(style.px(12.0)).w(style.px(142.0))
+        })
         .h(style.px(44.0))
         .mr(style.px(4.0))
         .pb(style.px(2.0))
@@ -3545,107 +3525,20 @@ fn cta_button(style: ControlStyle) -> impl IntoElement {
         .bg(style.background("cta-bg", "card-hi"))
         .shadow(style.shadows("cta-shadow"))
         .cursor_pointer()
-        .on_click(|_, _, cx| {
-            Triggers::open(cx, "header-add");
+        .on_click(move |_, _, cx| {
+            Triggers::open(cx, key);
         })
-        .child(parts.part(line_icon_with_stroke(
-            LineIconName::Plus,
-            metrics.s(18.),
-            metrics.s(2.),
-            fg,
-        )))
-        .child(add_label(&parts, metrics, 20., fg));
+        .child(parts.part(icon))
+        .when(!compact, |el| {
+            el.child(add_label(
+                &parts,
+                metrics,
+                20.,
+                fg,
+                if library { "设备列表" } else { "添加设备" },
+            ))
+        });
     parts.button(button, metrics)
-}
-
-/// Compact 2/3-column switch shown in the header on the photo devices page.
-fn photo_columns_toggle(
-    selected: u8,
-    style: ControlStyle,
-    state: &Entity<AppState>,
-) -> impl IntoElement {
-    let metrics = style.metrics;
-    let ink = style.color("ink");
-    let ink3 = style.color("ink-3");
-    let options: Vec<(u8, SharedString)> = vec![(2, "2 张".into()), (3, "3 张".into())];
-    let items: Vec<AnyElement> = options
-        .into_iter()
-        .map(|(value, label)| {
-            let active = selected == value;
-            let color: Hsla = if active {
-                Hsla::from(Rgba {
-                    r: 22.0 / 255.0,
-                    g: 24.0 / 255.0,
-                    b: 29.0 / 255.0,
-                    a: 1.0,
-                })
-            } else {
-                ink3
-            };
-            let state = state.clone();
-            div()
-                .id(gpui::ElementId::named_usize("header-cols", value as usize))
-                .flex_none()
-                .h(px(metrics.s(24.0)))
-                .px(px(metrics.s(9.0)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(metrics.s(7.0)))
-                .when(active, |el| {
-                    el.bg(solid_background(Rgba {
-                        r: 1.0,
-                        g: 1.0,
-                        b: 1.0,
-                        a: 1.0,
-                    }))
-                    .shadow(vec![
-                        BoxShadow::new(
-                            px(0.0),
-                            px(metrics.s(1.0)),
-                            Hsla::from(Rgba {
-                                r: 20.0 / 255.0,
-                                g: 20.0 / 255.0,
-                                b: 45.0 / 255.0,
-                                a: 0.20,
-                            }),
-                        )
-                        .blur_radius(px(metrics.s(3.0))),
-                    ])
-                })
-                .text_color(color)
-                .cursor_pointer()
-                .when(!active, |el| el.hover(move |el| el.text_color(ink)))
-                .on_click(move |_, _, cx| {
-                    state.update(cx, |app, cx| {
-                        if app.set_photo_cols(value) {
-                            cx.notify();
-                            println!("[main] photo cols -> {value}");
-                        }
-                    });
-                })
-                .font_family(FONT_BODY)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(metrics.font(14.0)))
-                .line_height(px(metrics.font(14.0)))
-                .whitespace_nowrap()
-                .child(label)
-                .press_feedback()
-                .into_any_element()
-        })
-        .collect();
-    div()
-        .flex()
-        .items_center()
-        .gap(style.px(2.0))
-        .h(style.px(30.0))
-        .p(style.px(2.0))
-        .rounded(style.px(9.0))
-        .border(style.px(1.0))
-        .border_color(style.color("ctrl-line"))
-        .bg(style.background("ctrl-bg", "card-hi"))
-        .shadow(style.shadows("ctrl-shadow"))
-        .children(items)
 }
 
 // ---------------------------------------------------------------------------
@@ -4128,7 +4021,7 @@ fn add_pill(
             Triggers::open(cx, "hero-add");
         })
         .child(parts.part(line_icon(LineIconName::Plus, metrics.s(18.0), fg)))
-        .child(add_label(&parts, metrics, 18., fg));
+        .child(add_label(&parts, metrics, 18., fg, "添加设备"));
     parts.button(button, metrics)
 }
 
@@ -4137,6 +4030,7 @@ fn add_label(
     metrics: Metrics,
     size: f32,
     color: Hsla,
+    label: &'static str,
 ) -> Div {
     let spec = TextSpec::new(FONT_BODY, size, FontWeight::BOLD).scaled(metrics);
     div()
@@ -4146,7 +4040,7 @@ fn add_label(
         .line_height(px((spec.size * 1.25).round().max(1.)))
         .font_weight(spec.weight)
         .text_color(color)
-        .child(parts.part(SharedString::from("添加设备")))
+        .child(parts.part(SharedString::from(label)))
 }
 
 // ---------------------------------------------------------------------------
@@ -4239,6 +4133,16 @@ fn photo_summary_card(
     let orb_size = (card_w * 0.46).min(card_h * 0.3);
     let card_id = format!("summary-photo-{}", status.id);
     let pct_text = logic::percent(level.map(f64::from));
+    let bump_w = snap.refresh_fx.bump_weight();
+    let pct_color = bumped_pct_color(
+        if fields.low {
+            tokens.color("ink-low").into()
+        } else {
+            ink
+        },
+        tokens.accent().into(),
+        bump_w,
+    );
 
     let watermark_el = vertical_watermark(watermark, wm_size, metrics, wm_color);
 
@@ -4274,6 +4178,8 @@ fn photo_summary_card(
         )
         .child(
             div()
+                .relative()
+                .top(px(metrics.s(bump_lift(bump_w))))
                 .mt(px(metrics.s(typ.content_w * 0.026)))
                 .flex()
                 .items_center()
@@ -4283,11 +4189,7 @@ fn photo_summary_card(
                     pct_text.clone(),
                     typ.pct,
                     FontWeight::BOLD,
-                    if fields.low {
-                        tokens.color("ink-low").into()
-                    } else {
-                        ink
-                    },
+                    pct_color,
                     metrics,
                     FONT_NUM,
                     1.15,
@@ -4491,6 +4393,10 @@ fn photo_summary_card(
                         .child(bot),
                 ),
         ))
+        .when_some(
+            refresh_card_overlay(metrics, tokens, &snap.refresh_fx),
+            |el, overlay| el.child(overlay),
+        )
         .child(
             div()
                 .id(gpui::ElementId::named_usize(
@@ -4607,7 +4513,7 @@ fn warm_photo_replay(
         MainPage::Devices => {
             let count = page_counts(&snap.statuses, &snap.display_devices).0;
             let available = (page_h - PHOTO_GRID_TOP - PHOTO_GRID_BOTTOM).max(120.0);
-            let grid = photo_grid_geometry(snap.photo_cols, content_w, available, count + 1);
+            let grid = photo_grid_geometry(content_w, available, count + 1);
             let row_height = grid.card_h + GRID_GAP;
             let top = scroll.offset / metrics.zoom;
             let first = ((top - PHOTO_GRID_TOP) / row_height).floor().max(0.0) as usize;
@@ -5368,10 +5274,26 @@ fn vertical_watermark(text: &str, size_design: f32, metrics: Metrics, color: Hsl
     if let Some((image, width, height)) =
         crate::services::vertical_text::texture(text, font_px, color)
     {
-        return img(ImageSource::Render(image))
+        // GPUI packs RenderImage into a sprite atlas and bilinear sampling at a
+        // fractional DPI can bleed a 1px line from the neighbouring tile on the
+        // right/bottom edge. The texture already carries 2px transparent padding,
+        // so clip 1px off every side to hide the outer sampled row/column.
+        let w = width as f32;
+        let h = height as f32;
+        return div()
+            .relative()
             .flex_none()
-            .w(px(width as f32))
-            .h(px(height as f32))
+            .w(px((w - 2.0).max(1.0)))
+            .h(px((h - 2.0).max(1.0)))
+            .overflow_hidden()
+            .child(
+                img(ImageSource::Render(image))
+                    .absolute()
+                    .left(px(-1.0))
+                    .top(px(-1.0))
+                    .w(px(w))
+                    .h(px(h)),
+            )
             .into_any_element();
     }
     let mut col = div().flex().flex_col().items_center();
@@ -5626,19 +5548,26 @@ fn content_region_height(page_h: f32) -> f32 {
 
 /// Summary content width (design px), same rule as the devices page.
 fn summary_content_width(window_w: f32, metrics: Metrics, sidebar_w: f32) -> f32 {
-    (window_w / metrics.zoom - sidebar_w - 20.0 - 24.0).max(560.0)
+    (window_w / metrics.zoom - sidebar_w - 20.0 - 24.0).max(420.0)
 }
 
-/// Auto-fit for the photo overview; empty states use the two placeholder tiles.
+/// Fit for the photo overview; empty states use the two placeholder tiles.
+/// Columns stay fixed to what the default canvas picks for this device count,
+/// so resizing scales the cards instead of reflowing the grid.
 fn photo_grid_fit(count: usize, width: f32, height: f32) -> logic::OverviewFit {
-    let items = if count == 0 { 2.0 } else { count as f64 };
-    logic::overview_fit_layout(
-        items,
-        f64::from(width),
-        f64::from(height),
-        f64::from(GRID_GAP),
-        logic::OVERVIEW_CARD_ASPECT,
-    )
+    let items = if count == 0 { 2 } else { count };
+    let gap = f64::from(GRID_GAP);
+    let aspect = logic::OVERVIEW_CARD_ASPECT;
+    let base = logic::overview_fit_layout(
+        items as f64,
+        logic::OVERVIEW_WIDTH,
+        logic::OVERVIEW_HEIGHT,
+        gap,
+        aspect,
+    );
+    let cols = base.cols.max(1);
+    let rows = items.div_ceil(cols);
+    logic::fixed_grid_fit(cols, rows, f64::from(width), f64::from(height), gap, aspect)
 }
 
 fn now_ms() -> f64 {
@@ -5646,6 +5575,18 @@ fn now_ms() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs_f64() * 1000.0)
         .unwrap_or(0.0)
+}
+
+/// Custom wallpaper for the next main-window bake. A wallpaper revision change
+/// (save / clear / preview) discards the copy kept from the previous revision so
+/// a cleared or replaced wallpaper can never fall back to it.
+fn custom_source_after_revision(
+    revision_changed: bool,
+    cached: Option<Option<std::sync::Arc<RgbaImage>>>,
+    current: Option<std::sync::Arc<RgbaImage>>,
+) -> Option<std::sync::Arc<RgbaImage>> {
+    let retained = if revision_changed { None } else { current };
+    cached.flatten().or(retained)
 }
 // ---------------------------------------------------------------------------
 // Devices page: pure geometry / interaction helpers
@@ -5834,17 +5775,21 @@ impl PhotoGhost {
                                         self.ink,
                                         FONT_MONO,
                                     ))
-                                    .child(photo_meta_row(
-                                        "供电状态",
-                                        &self.power,
-                                        typ,
-                                        m,
-                                        self.ink3,
-                                        self.ink,
-                                        FONT_BODY,
-                                    )),
+                                    .when(!typ.compact, |el| {
+                                        el.child(photo_meta_row(
+                                            "供电状态",
+                                            &self.power,
+                                            typ,
+                                            m,
+                                            self.ink3,
+                                            self.ink,
+                                            FONT_BODY,
+                                        ))
+                                    }),
                             )
-                            .child(photo_chip(self.chip, typ, m, self.tokens)),
+                            .when(!typ.compact, |el| {
+                                el.child(photo_chip(self.chip, typ, m, self.tokens))
+                            }),
                     ),
             )
             .child(
@@ -5982,14 +5927,17 @@ fn page_counts(statuses: &[BatteryStatus], display: &str) -> (usize, usize) {
     (visible, statuses.len().saturating_sub(visible))
 }
 
-/// Column switch is a photo-devices-only affordance.
 fn summary_orbs_wanted(statuses: &[BatteryStatus], display: &str) -> bool {
     statuses.iter().any(|status| is_shown(status, display))
 }
 
-fn shows_photo_columns_toggle(page: MainPage) -> bool {
+fn shows_photo_edit_toggle(page: MainPage) -> bool {
     page == MainPage::Devices
 }
+
+/// Device grid is fixed to at most four cards per row, two rows per page.
+const PHOTO_GRID_COLS: usize = 4;
+const PHOTO_GRID_ROWS_PER_PAGE: usize = 2;
 
 /// Device-page grid geometry in design pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -6002,16 +5950,12 @@ struct PhotoGridGeometry {
     content_h: f32,
 }
 
-/// Devices grid geometry: 2 columns fill one page, 3 columns fill two rows;
-/// extra cards scroll. Widths come from the real viewport, not the nominal 816.
-fn photo_grid_geometry(
-    cols: u8,
-    content_w: f32,
-    available_h: f32,
-    cells: usize,
-) -> PhotoGridGeometry {
-    let cols = cols.clamp(2, 3) as usize;
-    let rows_per_page = if cols == 3 { 2usize } else { 1 };
+/// Devices grid geometry: fixed four columns and two rows per page with a
+/// fixed 2/3 card aspect (same rule as the photo overview); extra rows scroll
+/// and the grid is centred in the viewport.
+fn photo_grid_geometry(content_w: f32, available_h: f32, cells: usize) -> PhotoGridGeometry {
+    let cols = PHOTO_GRID_COLS;
+    let rows_per_page = PHOTO_GRID_ROWS_PER_PAGE;
     let content_w = if content_w.is_finite() {
         content_w.max(1.0)
     } else {
@@ -6022,13 +5966,20 @@ fn photo_grid_geometry(
     } else {
         1.0
     };
-    // The 0.25 nudge keeps float rounding from wrapping a column.
-    let card_w = ((content_w - GRID_GAP * (cols as f32 - 1.0)) / cols as f32 - 0.25).max(1.0);
-    let card_h =
-        ((available_h - GRID_GAP * (rows_per_page as f32 - 1.0)) / rows_per_page as f32).max(1.0);
+    let fit = logic::fixed_grid_fit(
+        cols,
+        rows_per_page,
+        f64::from(content_w),
+        f64::from(available_h),
+        f64::from(GRID_GAP),
+        logic::OVERVIEW_CARD_ASPECT,
+    );
     let rows = cells.max(1).div_ceil(cols);
-    let grid_w = cols as f32 * card_w + GRID_GAP * (cols as f32 - 1.0);
-    let content_h = PHOTO_GRID_TOP + rows as f32 * card_h + GRID_GAP * (rows as f32 - 1.0).max(0.0);
+    let card_w = fit.card_width as f32;
+    let card_h = fit.card_height as f32;
+    let grid_w = fit.grid_width as f32;
+    let content_h =
+        PHOTO_GRID_TOP + rows.max(1) as f32 * card_h + GRID_GAP * (rows as f32 - 1.0).max(0.0);
     PhotoGridGeometry {
         cols,
         rows,
@@ -6045,39 +5996,6 @@ fn photo_card_orb_size(card_w: f32, card_h: f32) -> f32 {
     let content_w = (card_w.max(0.0) * 0.86 - 3.0).max(1.0);
     let frame_h = (card_w.max(0.0) * 114.0 / 207.0).min(card_h.max(0.0));
     (content_w * 0.46).min(frame_h).max(24.0)
-}
-
-/// Devices-mode photo typography (not the wider overview
-/// `@container` rules). Sizes are design px resolved from the card width.
-fn device_photo_typography(card_w: f32) -> PhotoTypography {
-    let w = if card_w.is_finite() {
-        card_w.max(0.0)
-    } else {
-        0.0
-    };
-    // Container query units resolve against the card content box (clientWidth
-    // minus 7 % padding and the 1 px border on each side).
-    let content_w = (w * 0.86 - 3.0).max(1.0);
-    let cq = |ratio: f32| content_w * ratio / 100.0;
-    PhotoTypography {
-        compact: false,
-        content_w,
-        brand: cq(8.6).clamp(20.0, 44.0),
-        // Main-window overrides.
-        model: cq(4.1).clamp(13.0, 22.0),
-        pct: cq(3.8).clamp(13.0, 18.0),
-        tag: cq(2.9).clamp(11.0, 14.0),
-        meta_label: cq(3.25).clamp(12.0, 15.0),
-        meta_value: cq(4.0).clamp(14.0, 18.0),
-        chip: cq(2.8).clamp(10.0, 14.0),
-        pad_top: w * 0.066,
-        pad_x: w * 0.07,
-        pad_bottom: w * 0.062,
-        gap_model: cq(0.9),
-        gap_label: cq(0.7),
-        gap_meta: cq(2.2),
-        gap_batt: cq(1.6),
-    }
 }
 
 /// Move one visible id to a new index; no-op on bad indices.
@@ -6167,7 +6085,7 @@ fn photo_devices_page(
         .filter(|status| is_shown(status, &snap.display_devices))
         .collect();
     let cells = if visible == 0 { 2 } else { visible + 1 };
-    let geometry = photo_grid_geometry(snap.photo_cols, content_w, available_h, cells);
+    let geometry = photo_grid_geometry(content_w, available_h, cells);
 
     // All configured devices are disconnected: one wide empty card
     // (`hiddenCount > 0` branch).
@@ -6268,6 +6186,7 @@ fn photo_devices_page(
             .flex()
             .flex_none()
             .items_start()
+            .justify_center()
             .gap(px(metrics.s(GRID_GAP)));
         for tile in chunk {
             row = row.child(tile);
@@ -6275,14 +6194,19 @@ fn photo_devices_page(
         rows.push(row.into_any_element());
     }
 
-    let content = div().w_full().pt(px(metrics.s(PHOTO_GRID_TOP))).child(
-        div()
-            .w(px(metrics.s(geometry.grid_w)))
-            .flex()
-            .flex_col()
-            .gap(px(metrics.s(GRID_GAP)))
-            .children(rows),
-    );
+    let content = div()
+        .w_full()
+        .pt(px(metrics.s(PHOTO_GRID_TOP)))
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .w(px(metrics.s(geometry.grid_w)))
+                .flex()
+                .flex_col()
+                .gap(px(metrics.s(GRID_GAP)))
+                .children(rows),
+        );
     photo_scroll_area(theme, metrics, scroll, view, page_h, content)
 }
 
@@ -6349,7 +6273,7 @@ fn photo_device_card(
     let fields = card_display(status, snap.good, snap.warn);
     let level = fields.level;
     let batt: Hsla = photo_band_rgba(level, status, snap, tokens).into();
-    let typ = device_photo_typography(card_w);
+    let typ = photo_typography(card_w);
     let appearance = snap
         .photo_cards
         .as_ref()
@@ -6366,6 +6290,16 @@ fn photo_device_card(
     let id = status.id.clone();
     let label = status.label.clone();
     let pct_text = logic::percent(level.map(f64::from));
+    let bump_w = snap.refresh_fx.bump_weight();
+    let pct_color = bumped_pct_color(
+        if fields.low {
+            tokens.color("ink-low").into()
+        } else {
+            ink
+        },
+        accent,
+        bump_w,
+    );
     let grip_bg = grip_background();
     let ghost: Option<PhotoGhost> = appearance.map(|appearance| PhotoGhost {
         card_w,
@@ -6413,12 +6347,15 @@ fn photo_device_card(
     let rename_label = label.clone();
 
     // Header: brand / model (rename target) / mini battery + percent.
+    // Only grid editing reserves room for the two top-right controls; normal
+    // cards keep the full content width like the summary overview cards.
+    let controls_reserve = if snap.photo_editing { 72.0 } else { 54.0 };
     let mut top = div()
         .relative()
         .flex_none()
         .flex()
         .flex_col()
-        .pr(px(metrics.s(72.0)))
+        .pr(px(metrics.s(controls_reserve)))
         .child(
             styled_text(
                 brand.to_owned(),
@@ -6439,7 +6376,7 @@ fn photo_device_card(
                     rename_field,
                     &rename_view,
                     metrics,
-                    card_w - typ.pad_x * 2.0 - 72.0,
+                    card_w - typ.pad_x * 2.0 - controls_reserve,
                 )),
         );
     } else {
@@ -6466,12 +6403,13 @@ fn photo_device_card(
                     metrics,
                     FONT_BODY,
                     1.25,
-                ))
-                .press_feedback(),
+                )),
         );
     }
     top = top.child(
         div()
+            .relative()
+            .top(px(metrics.s(bump_lift(bump_w))))
             .mt(px(metrics.s(typ.content_w * 0.026)))
             .flex()
             .items_center()
@@ -6481,11 +6419,7 @@ fn photo_device_card(
                 pct_text,
                 typ.pct,
                 FontWeight::BOLD,
-                if fields.low {
-                    tokens.color("ink-low").into()
-                } else {
-                    ink
-                },
+                pct_color,
                 metrics,
                 FONT_NUM,
                 1.15,
@@ -6560,7 +6494,7 @@ fn photo_device_card(
                         FONT_MONO,
                     ))
                 })
-                .when(appearance.is_none_or(|a| a.draft.power), |el| {
+                .when(!typ.compact && appearance.is_none_or(|a| a.draft.power), |el| {
                     el.child(photo_meta_row(
                         "供电状态",
                         fields.power,
@@ -6572,7 +6506,9 @@ fn photo_device_card(
                     ))
                 }),
         )
-        .child(photo_chip(fields.chip, typ, metrics, tokens));
+        .when(!typ.compact, |el| {
+            el.child(photo_chip(fields.chip, typ, metrics, tokens))
+        });
 
     let watermark_el = vertical_watermark(watermark, wm_size, metrics, wm_color);
 
@@ -6717,11 +6653,14 @@ fn photo_device_card(
                             view.request_device_delete(del_click_id.clone(), delete_grace, cx)
                         });
                     })
-                    .child(trash_icon(
-                        metrics.s(16.0 * (1.0 + 0.06 * trash_progress)),
-                        color_mix(tokens.color("ink-low").into(), ink2, trash_progress),
-                        trash_progress,
-                    ))
+                    .child({
+                        let p = vxe_ui::icons::quantize_progress(trash_progress);
+                        trash_icon(
+                            metrics.s(16.0 * (1.0 + 0.06 * p)),
+                            color_mix(tokens.color("ink-low").into(), ink2, p),
+                            p,
+                        )
+                    })
                     .press_feedback(),
             )
             .into_any_element()
@@ -6731,47 +6670,95 @@ fn photo_device_card(
         let drag_start_view = drag_view.clone();
         let drag_id = drag_source;
         let drag_label = label.clone();
+        let diag_view = view.clone();
+        let diag_device_id = id.clone();
+        let diag_icon_color = Hsla::from(Rgba {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.88,
+        });
         div()
-            .id(gpui::ElementId::named_usize(
-                "device-photo-grip",
-                stable_hash(&id),
-            ))
             .absolute()
             .top(px(metrics.s(9.0)))
             .right(px(metrics.s(9.0)))
-            .size(px(metrics.s(22.0)))
-            .rounded(px(metrics.s(7.0)))
-            .bg(grip_bg)
             .flex()
             .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .hover(move |el| {
-                el.bg(Hsla::from(Rgba {
-                    r: 0.498,
-                    g: 0.498,
-                    b: 0.498,
-                    a: 0.28,
-                }))
-            })
-            .on_hover(move |hovered, _, cx| notify_hover(&grip_view, &grip_id, *hovered, cx))
-            .on_drag(
-                DeviceDrag {
-                    id: drag_id,
-                    label: drag_label,
-                },
-                move |payload, _, _, cx| {
-                    drag_start_view.update(cx, |view, cx| {
-                        view.drag_source = Some(payload.id.clone());
-                        view.ensure_fx_ticker(cx);
-                        cx.notify();
-                    });
-                    let label: SharedString = payload.label.clone().into();
-                    let photo = ghost_for_drag.clone();
-                    cx.new(move |_| DragGhost { label, photo })
-                },
+            .gap(px(metrics.s(4.0)))
+            .child(
+                div()
+                    .id(gpui::ElementId::named_usize(
+                        "device-photo-diag",
+                        stable_hash(&id),
+                    ))
+                    .size(px(metrics.s(25.0)))
+                    .rounded(px(metrics.s(7.0)))
+                    .bg(accent.opacity(0.30))
+                    .border_1()
+                    .border_color(accent.opacity(0.52))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |el| el.bg(accent))
+                    .on_click(move |event, window, cx| {
+                        cx.stop_propagation();
+                        let position = event.position();
+                        let anchor = (f32::from(position.x), f32::from(position.y));
+                        let view = diag_view.clone();
+                        let device_id = diag_device_id.clone();
+                        view.update(cx, |view, cx| {
+                            view.open_diag(device_id, anchor, window, cx)
+                        });
+                    })
+                    .child(super::diag::diag_icon(
+                        metrics.s(15.0),
+                        diag_icon_color,
+                    ))
+                    .press_feedback(),
             )
-            .child(line_icon(LineIconName::Move, metrics.s(15.0), ink3))
+            .child(
+                div()
+                    .id(gpui::ElementId::named_usize(
+                        "device-photo-grip",
+                        stable_hash(&id),
+                    ))
+                    .size(px(metrics.s(22.0)))
+                    .rounded(px(metrics.s(7.0)))
+                    .bg(grip_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |el| {
+                        el.bg(Hsla::from(Rgba {
+                            r: 0.498,
+                            g: 0.498,
+                            b: 0.498,
+                            a: 0.28,
+                        }))
+                    })
+                    .on_hover(move |hovered, _, cx| {
+                        notify_hover(&grip_view, &grip_id, *hovered, cx)
+                    })
+                    .on_drag(
+                        DeviceDrag {
+                            id: drag_id,
+                            label: drag_label,
+                        },
+                        move |payload, _, _, cx| {
+                            drag_start_view.update(cx, |view, cx| {
+                                view.drag_source = Some(payload.id.clone());
+                                view.ensure_fx_ticker(cx);
+                                cx.notify();
+                            });
+                            let label: SharedString = payload.label.clone().into();
+                            let photo = ghost_for_drag.clone();
+                            cx.new(move |_| DragGhost { label, photo })
+                        },
+                    )
+                    .child(line_icon(LineIconName::Move, metrics.s(15.0), ink3)),
+            )
             .into_any_element()
     };
 
@@ -6911,6 +6898,10 @@ fn photo_device_card(
                 )
                 .child(controls),
         ))
+        .when_some(
+            refresh_card_overlay(metrics, tokens, &snap.refresh_fx),
+            |el, overlay| el.child(overlay),
+        )
 }
 
 /// Shared inline rename field with Esc-cancel.
@@ -6989,7 +6980,7 @@ fn photo_empty_devices_tile(
     card_h: f32,
 ) -> impl IntoElement {
     let ink: Hsla = tokens.ink().into();
-    let typ = device_photo_typography(card_w);
+    let typ = photo_typography(card_w);
     let orb_size = photo_card_orb_size(card_w, card_h);
     div()
         .id(gpui::ElementId::named_usize("devices-empty", index))
@@ -7244,6 +7235,56 @@ fn settings_pill(
     )
 }
 
+fn settings_preview_button(
+    id: &'static str,
+    active: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    metrics: Metrics,
+    style: ControlStyle,
+) -> impl IntoElement {
+    let tokens = style.tokens();
+    let text: Hsla = if active {
+        tokens.accent_fg().into()
+    } else {
+        tokens.ink().into()
+    };
+    let button = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(metrics.s(64.0)))
+        .h(px(metrics.s(44.0)))
+        .rounded_full()
+        .border_1()
+        .border_color(if active {
+            tokens.accent()
+        } else {
+            tokens.color("ctrl-line")
+        })
+        .bg(if active {
+            solid_background(tokens.accent())
+        } else {
+            style.background("ctrl-bg", "card-hi")
+        })
+        .shadow(style.shadows("ctrl-shadow"))
+        .text_color(text)
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(settings_text(
+            if active { "收起" } else { "预览" },
+            14.0,
+            FontWeight::BOLD,
+            text,
+            metrics,
+        ));
+    button
+        .when(!active, |el| {
+            el.hover(|el| el.border_color(tokens.color("ctrl-line-hover")))
+        })
+        .press_feedback()
+}
+
 fn settings_display_options() -> [SegmentedOption; 2] {
     [
         SegmentedOption::new("all", "显示全部"),
@@ -7282,10 +7323,13 @@ fn settings_page(
     let ink3: Hsla = tokens.ink3().into();
     let accent: Hsla = tokens.accent().into();
     let accent_fg: Hsla = tokens.color("accent-fg").into();
+    let content_w = (window_size.0 / metrics.zoom - snap.sidebar_w - 44.0).max(1.0);
+    let field_w = 364.0f32.min((content_w - 190.0).max(150.0));
 
     // ---- 外观与尺寸 -------------------------------------------------------
     let ui_style_state = state.clone();
     let ui_style_options = [
+        SegmentedOption::new("minimal", "极简"),
         SegmentedOption::new("photo", "实物卡片"),
         SegmentedOption::new("gallery", "焦点画廊"),
     ];
@@ -7295,16 +7339,23 @@ fn settings_page(
         snap.ui_style.as_str(),
         None,
         move |id: &str, _, cx| {
-            ui_style_state.update(cx, |app, cx| {
-                let enabled = id == "gallery";
-                if app.store.get("summary_gallery").and_then(Value::as_bool) != Some(enabled) {
-                    if let Err(error) = app.store.set("summary_gallery", Value::Bool(enabled)) {
-                        eprintln!("[settings] summary_gallery: {error}");
-                        return;
+            let id_owned = id.to_owned();
+            let style_state = ui_style_state.clone();
+            persist_store(&style_state, "ui_style", serde_json::json!(id_owned), cx);
+            persist_store(
+                &style_state,
+                "summary_gallery",
+                serde_json::json!(id == "gallery"),
+                cx,
+            );
+            if id == "minimal" {
+                style_state.update(cx, |app, cx| {
+                    if app.page == MainPage::Devices {
+                        app.page = MainPage::Summary;
                     }
                     cx.notify();
-                }
-            });
+                });
+            }
         },
         |_, _, _| {},
         style,
@@ -7376,7 +7427,7 @@ fn settings_page(
                     Some(hint),
                     HintTone::Muted,
                     RowSize::Row,
-                    settings_field(field, metrics, 364.0),
+                    settings_field(field, metrics, field_w),
                     metrics,
                     style,
                 )
@@ -7457,24 +7508,43 @@ fn settings_page(
         style,
     );
 
-    let pending_value = pending_scale.unwrap_or(snap.ui_scale);
-    let scale_dirty = pending_scale.is_some_and(|value| (value - snap.ui_scale).abs() > 0.0001);
-    let scale_view = view.clone();
-    let scale_step = stepper(
-        "settings-ui-scale",
-        pending_value,
-        0.5,
-        2.0,
-        0.05,
-        |value| format!("{value:.2}×"),
-        move |value: f32, _, cx| {
-            scale_view.update(cx, |view, cx| {
-                view.pending_ui_scale = Some((value * 100.0).round() / 100.0);
-                cx.notify();
-            });
-        },
-        style,
-    );
+    // A user-dragged main window size replaces the scale-driven default size:
+    // the stepper is disabled and the save slot shows a reset button instead.
+    let custom_main = snap.custom_main_size;
+    let pending_value = if custom_main {
+        snap.ui_scale_saved
+    } else {
+        pending_scale.unwrap_or(snap.ui_scale_saved)
+    };
+    let scale_dirty = !custom_main
+        && pending_scale.is_some_and(|value| (value - snap.ui_scale_saved).abs() > 0.0001);
+    let scale_step = if custom_main {
+        vxe_ui::primitives::stepper_disabled(
+            "settings-ui-scale",
+            pending_value,
+            |value| format!("{value:.2}×"),
+            style,
+        )
+        .into_any_element()
+    } else {
+        let scale_view = view.clone();
+        stepper(
+            "settings-ui-scale",
+            pending_value,
+            0.5,
+            2.0,
+            0.05,
+            |value| format!("{value:.2}×"),
+            move |value: f32, _, cx| {
+                scale_view.update(cx, |view, cx| {
+                    view.pending_ui_scale = Some((value * 100.0).round() / 100.0);
+                    cx.notify();
+                });
+            },
+            style,
+        )
+        .into_any_element()
+    };
     let discard_scale = view.clone();
     let mut scale_controls = div()
         .flex()
@@ -7487,7 +7557,38 @@ fn settings_page(
                 }
             });
         });
-    if scale_dirty {
+    if custom_main {
+        let ink2: Hsla = tokens.ink2().into();
+        let reset_view = view.clone();
+        scale_controls = scale_controls.child(
+            div()
+                .id("settings-scale-reset")
+                .flex_none()
+                .w(px(metrics.s(72.0)))
+                .h(px(metrics.s(34.0)))
+                .rounded_full()
+                .border_1()
+                .border_color(tokens.color("ctrl-line"))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(metrics.s(6.0)))
+                .cursor_pointer()
+                .hover(|s| s.bg(tokens.color("stepper-hover")))
+                .on_click(move |_, _, cx| {
+                    reset_view.update(cx, |view, cx| view.reset_main_window_size(cx));
+                })
+                .child(line_icon(LineIconName::Refresh, metrics.s(13.0), ink2))
+                .child(settings_text(
+                    "重置",
+                    14.0,
+                    FontWeight::BOLD,
+                    ink2,
+                    metrics,
+                ))
+                .press_feedback(),
+        );
+    } else if scale_dirty {
         let save_view = view.clone();
         scale_controls = scale_controls.child(
             div()
@@ -7554,56 +7655,113 @@ fn settings_page(
         },
         style,
     );
-    let scale_body = div()
+    let (actual_scale, actual_width, actual_height) =
+        crate::state::effective_main_ui_size(pending_value);
+    let scale_hint = if custom_main {
+        "已按拖动后的窗口尺寸显示；重置后回到此处倍率对应的大小"
+    } else {
+        "1× 为 832×576；总览 / 设备 / 设置共用，点「保存」生效"
+    };
+    let mut scale_body = div().flex().flex_col().child(settings_row(
+        "settings-row-ui-scale",
+        "主面板缩放",
+        Some(scale_hint),
+        HintTone::Muted,
+        RowSize::Sub,
+        scale_controls,
+        metrics,
+        style,
+    ));
+    if !custom_main && pending_value > actual_scale + 0.0001 {
+        let warning: Hsla = tokens.low().into();
+        scale_body = scale_body.child(
+            div()
+                .id("settings-scale-limit-hint")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w_full()
+                .mt(px(metrics.s(2.0)))
+                .mb(px(metrics.s(6.0)))
+                .px(px(metrics.s(12.0)))
+                .py(px(metrics.s(7.0)))
+                .rounded(px(metrics.s(10.0)))
+                .border_1()
+                .border_color(warning.opacity(0.35))
+                .bg(warning.opacity(0.08))
+                .child(
+                    settings_text(
+                        format!(
+                            "当前屏幕放不下该倍率，主面板实际按 {:.2}× 显示（{}×{} 像素）",
+                            actual_scale, actual_width, actual_height
+                        ),
+                        13.0,
+                        FontWeight::NORMAL,
+                        warning,
+                        metrics,
+                    )
+                    .text_center(),
+                ),
+        );
+    }
+    let popup_preview_active = snap.scale_preview == Some(SurfaceId::Popup);
+    let popup_preview_button = settings_preview_button(
+        "settings-preview-popup",
+        popup_preview_active,
+        move |_, _, _| {
+            crate::state::send_global_action(if popup_preview_active {
+                AppAction::ScalePreviewHide(SurfaceId::Popup)
+            } else {
+                AppAction::ScalePreviewShow(SurfaceId::Popup)
+            });
+        },
+        metrics,
+        style,
+    );
+    let popup_controls = div()
         .flex()
-        .flex_col()
+        .items_center()
+        .gap(px(metrics.s(10.0)))
+        .child(popup_preview_button)
+        .child(popup_scale_step);
+    let tip_preview_active = snap.scale_preview == Some(SurfaceId::Tooltip);
+    let tip_preview_button = settings_preview_button(
+        "settings-preview-tip",
+        tip_preview_active,
+        move |_, _, _| {
+            crate::state::send_global_action(if tip_preview_active {
+                AppAction::ScalePreviewHide(SurfaceId::Tooltip)
+            } else {
+                AppAction::ScalePreviewShow(SurfaceId::Tooltip)
+            });
+        },
+        metrics,
+        style,
+    );
+    let tip_controls = div()
+        .flex()
+        .items_center()
+        .gap(px(metrics.s(10.0)))
+        .child(tip_preview_button)
+        .child(tip_scale_step);
+    let scale_body = scale_body
         .child(settings_row(
-            "settings-row-ui-scale",
-            "主面板缩放",
-            Some("1× 为 832×576；总览 / 设备 / 设置共用，点「保存」生效"),
-            HintTone::Muted,
-            RowSize::Sub,
-            scale_controls,
-            metrics,
-            style,
-        ))
-        .child(settings_row_hover(
             "settings-row-popup-scale",
             "预览卡片缩放",
-            Some("托盘左键弹出的电量卡片大小，鼠标停在这行即时预览"),
+            Some("托盘左键弹出的电量卡片大小，点「预览」查看"),
             HintTone::Muted,
             RowSize::Sub,
-            popup_scale_step,
-            Some(HoverHooks::new(
-                |_, _| {
-                    crate::state::send_global_action(AppAction::ScalePreviewShow(SurfaceId::Popup))
-                },
-                |_, _| {
-                    crate::state::send_global_action(AppAction::ScalePreviewHide(SurfaceId::Popup))
-                },
-            )),
+            popup_controls,
             metrics,
             style,
         ))
-        .child(settings_row_hover(
+        .child(settings_row(
             "settings-row-tip-scale",
             "悬停卡片缩放",
-            Some("托盘图标悬停显示的卡片大小，鼠标停在这行即时预览"),
+            Some("托盘图标悬停显示的卡片大小，点「预览」查看"),
             HintTone::Muted,
             RowSize::Sub,
-            tip_scale_step,
-            Some(HoverHooks::new(
-                |_, _| {
-                    crate::state::send_global_action(AppAction::ScalePreviewShow(
-                        SurfaceId::Tooltip,
-                    ))
-                },
-                |_, _| {
-                    crate::state::send_global_action(AppAction::ScalePreviewHide(
-                        SurfaceId::Tooltip,
-                    ))
-                },
-            )),
+            tip_controls,
             metrics,
             style,
         ));
@@ -7619,6 +7777,13 @@ fn settings_page(
             scale_fold_view.update(cx, |view, cx| {
                 view.fold_scale = !view.fold_scale;
                 let on = view.fold_scale;
+                let preview = (!on)
+                    .then(|| view.state.read(cx).scale_preview)
+                    .flatten()
+                    .filter(|id| matches!(id, SurfaceId::Popup | SurfaceId::Tooltip));
+                if let Some(id) = preview {
+                    crate::state::send_global_action(AppAction::ScalePreviewHide(id));
+                }
                 view.set_icon_lottie("fold-scale", on, MENU_LOTTIE_MS, cx);
             });
         },
@@ -7969,8 +8134,8 @@ fn settings_page(
                 .into()
         });
 
-    let title_field = settings_field(&fields.alert_title, metrics, 364.0);
-    let subtitle_field = settings_field(&fields.alert_subtitle, metrics, 364.0);
+    let title_field = settings_field(&fields.alert_title, metrics, field_w);
+    let subtitle_field = settings_field(&fields.alert_subtitle, metrics, field_w);
     let pos_label = if snap.alert_pos.is_some() {
         "已自定义"
     } else {
@@ -8503,13 +8668,14 @@ fn settings_page(
                             .overflow_hidden()
                             .max_w(px(metrics.s(520.0)))
                             .truncate()
-                            .child(settings_text(
-                                display_path,
-                                13.0,
-                                FontWeight::NORMAL,
-                                ink3,
-                                metrics,
-                            )),
+                            .pb(px(metrics.s(2.0)))
+                            .child(div()
+                                .font_family(FONT_BODY)
+                                .text_size(px(metrics.font(13.0)))
+                                .line_height(px(metrics.font(13.0) * 1.45))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(ink3)
+                                .child(display_path)),
                     ),
             )
             .child({
@@ -8718,8 +8884,10 @@ fn settings_page(
                         let offset = scroll.offset().y.clamp(-scroll.max_offset().y, px(0.0));
                         if view.settings_scroll_offset != offset {
                             view.settings_scroll_offset = offset;
-                            if let Some(id) = view.state.read(cx).scale_preview {
-                                crate::state::send_global_action(AppAction::ScalePreviewHide(id));
+                            if view.state.read(cx).scale_preview == Some(SurfaceId::Alert) {
+                                crate::state::send_global_action(AppAction::ScalePreviewHide(
+                                    SurfaceId::Alert,
+                                ));
                             }
                         }
                     });
@@ -8782,6 +8950,29 @@ fn render_texture(rgba: RgbaImage) -> std::sync::Arc<RenderImage> {
     }
     let bgra = RgbaImage::from_raw(width, height, raw).expect("BGRA swap keeps the length");
     std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(bgra)]))
+}
+
+fn solid_texture(color: Rgba, width: u32, height: u32) -> std::sync::Arc<RenderImage> {
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let pixel = image::Rgba([
+        channel(color.r),
+        channel(color.g),
+        channel(color.b),
+        255,
+    ]);
+    render_texture(RgbaImage::from_pixel(width.max(1), height.max(1), pixel))
+}
+
+/// Cheap solid-colour stand-in installed while the real glass bake runs off
+/// the UI thread; replaced on the next rendered frame once bake completes.
+fn placeholder_glass(theme: &'static Theme, width: u32, height: u32) -> GlassTextures {
+    let tokens = theme.tokens();
+    GlassTextures {
+        window_bg: solid_texture(tokens.color("bg"), width, height),
+        card_bg: solid_texture(tokens.color("card"), width, height),
+        width,
+        height,
+    }
 }
 
 fn text_el(text: impl Into<SharedString>, spec: TextSpec, color: Hsla) -> Div {
@@ -8901,41 +9092,6 @@ fn persist_store(
 // ---------------------------------------------------------------------------
 // Wallpaper
 // ---------------------------------------------------------------------------
-
-/// Token-derived stand-in background so the shell still renders without assets.
-fn fallback_wallpaper(theme: &Theme) -> RgbaImage {
-    let width = 1600u32;
-    let height = 1000u32;
-    let mut image = RgbaImage::new(width, height);
-    let bg = theme.tokens.color("bg");
-    let card = theme.tokens.color("card-top");
-    let accent = theme.tokens.accent();
-    for (x, y, pixel) in image.enumerate_pixels_mut() {
-        let fx = x as f32 / width as f32;
-        let fy = y as f32 / height as f32;
-        let base = mix_rgba(bg, card, 0.15 + 0.35 * fy);
-        let dx = fx - 0.3;
-        let dy = fy - 0.3;
-        let glow = (1.0 - (dx * dx + dy * dy).sqrt() / 0.55).clamp(0.0, 1.0);
-        let color = mix_rgba(base, accent, glow * glow * 0.30);
-        *pixel = image::Rgba([channel(color.r), channel(color.g), channel(color.b), 255]);
-    }
-    image
-}
-
-fn mix_rgba(from: Rgba, to: Rgba, amount: f32) -> Rgba {
-    let amount = amount.clamp(0.0, 1.0);
-    Rgba {
-        r: from.r * (1.0 - amount) + to.r * amount,
-        g: from.g * (1.0 - amount) + to.g * amount,
-        b: from.b * (1.0 - amount) + to.b * amount,
-        a: 1.0,
-    }
-}
-
-fn channel(value: f32) -> u8 {
-    (value.clamp(0.0, 1.0) * 255.0).round() as u8
-}
 
 // ---------------------------------------------------------------------------
 // Minimal token gradient parsing (primitives keep their parser private)
@@ -9190,6 +9346,30 @@ mod tests {
         assert_eq!(drag_lift_offset(true), -6.0);
     }
 
+    #[test]
+    fn revision_change_discards_stale_custom_wallpaper() {
+        let old = Arc::new(RgbaImage::new(2, 2));
+        let new = Arc::new(RgbaImage::new(3, 3));
+        // Unchanged revision: the cached source or kept copy is reused.
+        assert!(Arc::ptr_eq(
+            &custom_source_after_revision(false, None, Some(old.clone())).unwrap(),
+            &old
+        ));
+        assert!(Arc::ptr_eq(
+            &custom_source_after_revision(false, Some(Some(new.clone())), Some(old.clone()))
+                .unwrap(),
+            &new
+        ));
+        // Revision changed (clear/save): the old copy is dropped.
+        assert!(custom_source_after_revision(true, None, Some(old.clone())).is_none());
+        assert!(custom_source_after_revision(true, Some(None), Some(old)).is_none());
+        // A freshly cached source from the new revision still wins.
+        assert!(Arc::ptr_eq(
+            &custom_source_after_revision(true, Some(Some(new.clone())), None).unwrap(),
+            &new
+        ));
+    }
+
     fn status(id: &str, state: BatteryState, level: Option<u8>, last: Option<u8>) -> BatteryStatus {
         BatteryStatus {
             id: id.to_owned(),
@@ -9370,17 +9550,26 @@ mod tests {
         let narrow = photo_grid_fit(3, 700.0, 380.0);
         assert!(narrow.card_width < 262.666_67);
         assert!(narrow.grid_width <= 700.0);
+        // Resizing keeps the column count (no grid reflow).
+        assert_eq!((narrow.cols, narrow.rows), (3, 1));
+        let wide = photo_grid_fit(3, 1400.0, 700.0);
+        assert_eq!((wide.cols, wide.rows), (3, 1));
+        assert!(wide.card_width > 262.666_67);
     }
 
     #[test]
     fn card_typography_breakpoint_and_clamps() {
         assert!(
-            photo_typography(200.0).compact,
-            "content box <= 175 design px is compact"
+            photo_typography(143.0).compact,
+            "content box <= 120 design px is compact"
         );
         assert!(
-            !photo_typography(208.0).compact,
-            "above the container query keeps the chip"
+            !photo_typography(143.5).compact,
+            "above the compact threshold keeps the chip"
+        );
+        assert!(
+            !photo_typography(193.5).compact,
+            "the 1x four-column devices card stays complete"
         );
 
         let small = photo_typography(200.0);
@@ -9431,81 +9620,72 @@ mod tests {
 
     #[test]
     fn photo_grid_geometry_matches_the_design() {
-        // Design viewport: 816 wide, 604 available, 3 cards + the add tile.
-        let three = photo_grid_geometry(3, 816.0, 604.0, 4);
-        assert_eq!((three.cols, three.rows), (3, 2));
-        close(three.card_w, (816.0 - 28.0) / 3.0 - 0.25);
-        close(three.card_h, logic::devices_row_height(3) as f32);
-        close(three.grid_w, 3.0 * ((816.0 - 28.0) / 3.0 - 0.25) + 28.0);
-        close(three.content_h, 20.0 + 2.0 * 295.0 + 14.0);
-        assert!(three.grid_w <= 816.0);
+        // Design viewport: 816 wide, 604 available, fixed four columns.
+        let four = photo_grid_geometry(816.0, 604.0, 4);
+        assert_eq!((four.cols, four.rows), (4, 1));
+        close(four.card_w, (816.0 - 3.0 * 14.0) / 4.0);
+        close(four.card_h, four.card_w * 1.5);
+        close(four.grid_w, 4.0 * four.card_w + 3.0 * 14.0);
+        close(four.content_h, 20.0 + four.card_h);
 
-        let two = photo_grid_geometry(2, 816.0, 604.0, 3);
-        assert_eq!((two.cols, two.rows), (2, 2));
-        close(two.card_w, (816.0 - 14.0) / 2.0 - 0.25);
-        close(two.card_h, 604.0);
-        assert!(two.grid_w <= 816.0);
+        let eight = photo_grid_geometry(816.0, 604.0, 8);
+        assert_eq!((eight.cols, eight.rows), (4, 2));
+        close(eight.card_w, four.card_w);
+        close(eight.content_h, 20.0 + 2.0 * eight.card_h + 14.0);
 
         // Real GPUI client area (816×568 native at zoom 0.8): 796 × 586.
-        let real = photo_grid_geometry(3, 796.0, 586.0, 4);
-        close(real.card_w, (796.0 - 28.0) / 3.0 - 0.25);
-        close(real.card_h, (586.0 - 14.0) / 2.0);
-        close(real.content_h, 606.0);
+        let real = photo_grid_geometry(796.0, 586.0, 4);
+        close(real.card_w, (796.0 - 3.0 * 14.0) / 4.0);
+        close(real.card_h, real.card_w * 1.5);
+        close(real.content_h, 20.0 + real.card_h);
         assert!(real.grid_w <= 796.0);
     }
 
     #[test]
-    fn photo_grid_geometry_clamps_columns_and_degenerate_sizes() {
-        assert_eq!(photo_grid_geometry(1, 816.0, 604.0, 1).cols, 2);
-        assert_eq!(photo_grid_geometry(9, 816.0, 604.0, 1).cols, 3);
+    fn photo_grid_geometry_scales_without_reflowing() {
+        // Ultra-wide: fixed four columns and two rows per page stay; the card
+        // aspect is kept and the grid stays within the viewport.
+        let ultra = photo_grid_geometry(1400.0, 400.0, 4);
+        assert_eq!((ultra.cols, ultra.rows), (4, 1));
+        close(ultra.card_h, (400.0 - 14.0) / 2.0);
+        close(ultra.card_w, ultra.card_h * 2.0 / 3.0);
+        assert!(ultra.grid_w <= 1400.0);
+        // Narrow tall window: width-limited cards, two rows of four.
+        let tall = photo_grid_geometry(700.0, 1000.0, 5);
+        assert_eq!((tall.cols, tall.rows), (4, 2));
+        close(tall.card_w, (700.0 - 3.0 * 14.0) / 4.0);
+        close(tall.card_h, tall.card_w * 1.5);
+        assert!(tall.grid_w <= 700.0);
+    }
+
+    #[test]
+    fn photo_grid_geometry_fixed_columns_and_degenerate_sizes() {
+        assert_eq!(photo_grid_geometry(816.0, 604.0, 1).cols, 4);
+        assert_eq!(photo_grid_geometry(816.0, 604.0, 99).cols, 4);
         // Empty cell list still reserves one row.
-        let empty = photo_grid_geometry(3, 816.0, 604.0, 0);
+        let empty = photo_grid_geometry(816.0, 604.0, 0);
         assert_eq!(empty.rows, 1);
         // Never produce negative/zero card sizes.
-        let tiny = photo_grid_geometry(3, 0.0, 0.0, 1);
+        let tiny = photo_grid_geometry(0.0, 0.0, 1);
         assert!(tiny.card_w >= 1.0);
         assert!(tiny.card_h >= 1.0);
         assert!(tiny.grid_w > 0.0);
         // NaN inputs fall back to 1 px content instead of NaN geometry.
-        let nan = photo_grid_geometry(3, f32::NAN, f32::NAN, 1);
+        let nan = photo_grid_geometry(f32::NAN, f32::NAN, 1);
         assert!(nan.card_w.is_finite() && nan.card_w >= 1.0);
         assert!(nan.card_h.is_finite() && nan.card_h >= 1.0);
     }
 
     #[test]
     fn photo_grid_adds_rows_beyond_the_first_page() {
-        let seven = photo_grid_geometry(3, 816.0, 604.0, 7);
-        assert_eq!(seven.rows, 3);
-        close(seven.content_h, 20.0 + 3.0 * 295.0 + 2.0 * 14.0);
-        let eight = photo_grid_geometry(3, 816.0, 604.0, 8);
-        assert_eq!(eight.rows, 3, "8 cells = 3 rows of 3");
-        let nine = photo_grid_geometry(3, 816.0, 604.0, 9);
+        let seven = photo_grid_geometry(816.0, 604.0, 7);
+        assert_eq!(seven.rows, 2);
+        close(seven.content_h, 20.0 + 2.0 * seven.card_h + 14.0);
+        let eight = photo_grid_geometry(816.0, 604.0, 8);
+        assert_eq!(eight.rows, 2, "8 cells = 2 rows of 4");
+        let nine = photo_grid_geometry(816.0, 604.0, 9);
         assert_eq!(nine.rows, 3);
-    }
-
-    #[test]
-    fn devices_photo_typography_uses_devices_mode_clamps() {
-        let card = device_photo_typography(262.4);
-        assert!(
-            !card.compact,
-            "devices cards never use the overview breakpoint"
-        );
-        close(card.brand, 20.0);
-        close(card.model, 13.0);
-        close(card.pct, 13.0);
-        close(card.meta_label, 12.0);
-        close(card.meta_value, 14.0);
-        close(card.chip, 10.0);
-        close(card.pad_top, 262.4 * 0.066);
-        close(card.pad_x, 262.4 * 0.07);
-        close(card.pad_bottom, 262.4 * 0.062);
-
-        let wide = device_photo_typography(500.0);
-        close(wide.brand, (500.0 * 0.86 - 3.0) * 0.086);
-        close(wide.model, (500.0 * 0.86 - 3.0) * 0.041);
-        close(wide.chip, (500.0 * 0.86 - 3.0) * 0.028);
-        assert!(wide.model > card.model);
-        assert!(device_photo_typography(0.0).brand >= 20.0);
+        close(nine.content_h, 20.0 + 3.0 * nine.card_h + 2.0 * 14.0);
     }
 
     #[test]
@@ -9584,9 +9764,9 @@ mod tests {
 
     #[test]
     fn columns_toggle_is_devices_only() {
-        assert!(shows_photo_columns_toggle(MainPage::Devices));
-        assert!(!shows_photo_columns_toggle(MainPage::Summary));
-        assert!(!shows_photo_columns_toggle(MainPage::Settings));
+        assert!(shows_photo_edit_toggle(MainPage::Devices));
+        assert!(!shows_photo_edit_toggle(MainPage::Summary));
+        assert!(!shows_photo_edit_toggle(MainPage::Settings));
     }
 
     #[test]

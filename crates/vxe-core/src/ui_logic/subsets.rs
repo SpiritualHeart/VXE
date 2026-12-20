@@ -45,6 +45,7 @@ impl DeviceDisplay {
 }
 
 /// 按「设备显示」设置过滤状态列表。
+#[cfg(test)]
 pub fn filter_statuses_by_display(
     statuses: &[DeviceStatus],
     mode: DeviceDisplay,
@@ -87,6 +88,7 @@ where
 /// 照片卡片/总览的可见设备 id，顺序沿用配置数组（持久化顺序）。
 ///
 /// 卡片按 id 去找状态与图片，所以这里只回传 id，调用方再按 id 取实体。
+#[cfg(test)]
 pub fn photo_card_ids(
     config_ids: &[String],
     status_by_id: &HashMap<String, DeviceStatus>,

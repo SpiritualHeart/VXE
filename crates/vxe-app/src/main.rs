@@ -42,7 +42,6 @@ struct Args {
     hotkey: Option<String>,
     theme_toggle_after: Option<u64>,
     refresh_after: Option<u64>,
-    veil_freeze: Option<f32>,
     page_freeze: Option<f32>,
     page_switch: Option<(MainPage, u64)>,
     sidebar_freeze: Option<f32>,
@@ -66,7 +65,6 @@ fn parse_args() -> Args {
         hotkey: None,
         theme_toggle_after: None,
         refresh_after: None,
-        veil_freeze: None,
         page_freeze: None,
         page_switch: None,
         sidebar_freeze: None,
@@ -166,15 +164,6 @@ fn parse_args() -> Args {
                         .expect("--refresh-after must be a number"),
                 );
             }
-            "--veil-freeze" if cfg!(debug_assertions) => {
-                args.veil_freeze = Some(
-                    iter.next()
-                        .expect("--veil-freeze needs a 0..1 sweep value")
-                        .parse::<f32>()
-                        .expect("--veil-freeze must be a number")
-                        .clamp(0.0, 1.0),
-                );
-            }
             "--page-freeze" if cfg!(debug_assertions) => {
                 args.page_freeze = Some(
                     iter.next()
@@ -235,9 +224,9 @@ fn parse_args() -> Args {
             "--help" | "-h" => {
                 println!(
                     "VXE GPUI shell\n\
-                     --surface main|popup|tooltip|add|inspector|alert|menu|bg\n\
+                     --surface main|popup|tooltip|add|library|inspector|alert|menu|bg\n\
                      --rows N\n\
-                     --all (open the 7 physical surfaces)\n\
+                     --all (open the 8 physical surfaces)\n\
                      --hide-after N (debug: hide all, then reaper destroys after 5 s)\n\
                      --reopen-after N (debug: hide at N, show main 500 ms later)\n\
                      --cold-reopen-after N (debug: hide at N, cold-show main after the 5 s reap)\n\
@@ -246,7 +235,6 @@ fn parse_args() -> Args {
                      --hotkey ctrl+alt+d\n\
                      --theme-toggle-after N (debug: request a theme reveal N ms after start)\n\
                      --refresh-after N (debug: start a manual refresh N ms after start)\n\
-                     --veil-freeze T (debug: pin the refresh veil at sweep progress T)\n\
                      --page-freeze N (debug: pin the page transition at N ms; <140 = exit)\n\
                      --sidebar-freeze P (debug: pin the sidebar collapse width at P)\n\
                      --motion-freeze T (debug: pin the window enter/leave at T)\n\
@@ -363,6 +351,31 @@ fn main() {
             // 之前只在背景编辑器里初始化过，添加窗等表面点击会 panic。
             gpui_base::init(cx);
             let state = AppState::load(cx);
+            // 自定义 background.dat 的首次读取+旋转放到后台，冷启动 UI 线程不阻塞。
+            if state.read(cx).cached_saved_background().is_none()
+                && state.read(cx).has_saved_background()
+            {
+                let preload_state = state.clone();
+                let rotation = state.read(cx).background_rotation();
+                let source_revision = state.read(cx).background_revision;
+                cx.spawn(async move |cx| {
+                    let loaded = cx
+                        .background_executor()
+                        .spawn(async move { AppState::decode_saved_background_file(rotation) })
+                        .await;
+                    let _ = cx.update(|cx| {
+                        preload_state.update(cx, |app, cx| {
+                            // A clear/save bumped the revision while decoding: drop the stale read.
+                            if app.background_revision != source_revision {
+                                return;
+                            }
+                            app.adopt_saved_background(loaded);
+                            cx.notify();
+                        });
+                    });
+                })
+                .detach();
+            }
             use vxe_ui::primitives::PressTheme;
             cx.set_global(PressTheme(state.read(cx).theme == ThemeId::Dark));
             cx.observe(&state, |state, cx| {
@@ -374,12 +387,6 @@ fn main() {
             .detach();
             let state_for_loop = state.clone();
             let motion_state = state.clone();
-            if let Some(freeze) = args.veil_freeze {
-                state.update(cx, |app, cx| {
-                    app.veil_freeze = Some(freeze);
-                    cx.notify();
-                });
-            }
             if let Some(freeze) = args.page_freeze {
                 state.update(cx, |app, cx| {
                     app.page_freeze = Some(freeze);
@@ -502,6 +509,7 @@ fn main() {
                     (SurfaceId::Main, 1usize),
                     (SurfaceId::Popup, 3),
                     (SurfaceId::Add, 1),
+                    (SurfaceId::Library, 1),
                     (SurfaceId::Inspector, 1),
                     (SurfaceId::Alert, 1),
                     (SurfaceId::Menu, 1),
@@ -674,7 +682,7 @@ fn main() {
                             .as_ref()
                             .and_then(Shell::main_surface)
                             .map(|(hwnd, _)| hwnd)?;
-                        let ui_scale = state.read(cx).store.ui_scale() as f32;
+                        let ui_scale = state.read(cx).ui_scale();
                         services::theme_reveal::debug_header_origin(hwnd, ui_scale)
                     });
                     match origin {
@@ -764,14 +772,23 @@ fn main() {
                 let mut last_periodic = Instant::now();
                 let mut scheduled_interval =
                     cx.update(|cx| refresh_state.read(cx).store.refresh_seconds());
-                loop {
+                'main_loop: loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(50))
                         .await;
 
-                    let action =
-                        cx.update(|cx| refresh_state.update(cx, |app, _| app.poll_action()));
-                    if let Some(action) = action {
+                    // Drain every queued action per tick; one action per 50 ms
+                    // queued up fast clicks and held arrow keys.
+                    let actions = cx.update(|cx| {
+                        refresh_state.update(cx, |app, _| {
+                            let mut actions = Vec::new();
+                            while let Some(action) = app.poll_action() {
+                                actions.push(action);
+                            }
+                            actions
+                        })
+                    });
+                    for action in actions {
                         match action {
                             state::AppAction::ThemeReveal { origin } => {
                                 let target_dark =
@@ -985,7 +1002,14 @@ fn main() {
                                         && let Some(shell) = shell.borrow_mut().as_mut()
                                     {
                                         shell.release_hotkey();
-                                        shell.relayout_surface(cx, SurfaceId::Main);
+                                        for id in [
+                                            SurfaceId::Main,
+                                            SurfaceId::Add,
+                                            SurfaceId::Inspector,
+                                            SurfaceId::Bg,
+                                        ] {
+                                            shell.relayout_surface(cx, id);
+                                        }
                                         let app = refresh_state.read(cx);
                                         let rows = (
                                             displayed_device_count(app, "display_popup")
@@ -1278,7 +1302,11 @@ fn main() {
                             }
                             state::AppAction::RelayoutSettingsSurface(id) => {
                                 cx.update(|cx| {
-                                    if let Some(shell) = shell.borrow_mut().as_mut() {
+                                    let rewarm = {
+                                        let mut shell_ref = shell.borrow_mut();
+                                        let Some(shell) = shell_ref.as_mut() else {
+                                            return;
+                                        };
                                         let app = refresh_state.read(cx);
                                         match id {
                                             SurfaceId::Popup | SurfaceId::Tooltip => {
@@ -1288,12 +1316,19 @@ fn main() {
                                                     tooltip_rows(app),
                                                 );
                                                 shell.refresh_tray_card_sizes(cx, rows.0, rows.1);
+                                                // Scale / row changes invalidate the warm
+                                                // backdrop keys; warm them again off the UI.
+                                                shell.main_view(cx)
                                             }
                                             SurfaceId::Alert if app.scale_preview == Some(id) => {
-                                                shell.relayout_surface(cx, id)
+                                                shell.relayout_surface(cx, id);
+                                                None
                                             }
-                                            _ => {}
+                                            _ => None,
                                         }
+                                    };
+                                    if let Some(view) = rewarm {
+                                        view.update(cx, |view, cx| view.request_panel_warm(cx));
                                     }
                                 });
                             }
@@ -1306,6 +1341,28 @@ fn main() {
                                 println!("[main] main window resized for ui_scale");
                             }
                             state::AppAction::Hide(id) => {
+                                if id == SurfaceId::Main {
+                                    let preview = cx.update(|cx| {
+                                        refresh_state.update(cx, |app, cx| {
+                                            let preview = app.scale_preview.take();
+                                            if preview.is_some() {
+                                                cx.notify();
+                                            }
+                                            preview
+                                        })
+                                    });
+                                    if let Some(preview) = preview {
+                                        cx.update(|cx| {
+                                            if let Some(shell) = shell.borrow_mut().as_mut() {
+                                                if preview == SurfaceId::Alert {
+                                                    shell.hide_alert(cx);
+                                                } else {
+                                                    shell.hide(preview);
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
                                 if id == SurfaceId::Bg {
                                     cx.update(|cx| {
                                         refresh_state.update(cx, |app, cx| {
@@ -1350,7 +1407,7 @@ fn main() {
                             }
                             state::AppAction::Quit => {
                                 cx.update(|cx| cx.quit());
-                                break;
+                                break 'main_loop;
                             }
                             state::AppAction::RefreshNow => {
                                 // 手动刷新：清掉成功读数的最小间隔节流，立刻重新询问设备。
@@ -1630,8 +1687,25 @@ fn main() {
                     let ticks = cx.update(|cx| {
                         let (refreshed, ticks) = refresh_state.update(cx, |app, cx| {
                             let refreshed = app.poll_refresh();
+                            let diag = app.poll_diag(Instant::now());
+                            // The capsule's 5850 ms timer starts only after its
+                            // first frame is visible; a vanished window rolls back.
+                            if app.alert_showing
+                                && app.alert_started.is_none()
+                                && !app.alert_position_mode
+                            {
+                                match shell.borrow().as_ref().and_then(Shell::alert_first_frame) {
+                                    Some(true) => {
+                                        app.mark_alert_visible(Instant::now());
+                                    }
+                                    None => {
+                                        app.rollback_alert_show();
+                                    }
+                                    Some(false) => {}
+                                }
+                            }
                             let ticks = app.poll_alert_tick(Instant::now());
-                            if refreshed || !ticks.is_empty() {
+                            if refreshed || diag || !ticks.is_empty() {
                                 cx.notify();
                             }
                             (refreshed, ticks)
@@ -1675,7 +1749,15 @@ fn main() {
                                     payload.device, payload.battery, mode
                                 );
                                 if mode.shows_popup() {
-                                    show_alert_surface(cx, &shell, &refresh_state).await;
+                                    let shown =
+                                        show_alert_surface(cx, &shell, &refresh_state).await;
+                                    if !shown {
+                                        cx.update(|cx| {
+                                            refresh_state.update(cx, |app, _| {
+                                                app.rollback_alert_show();
+                                            });
+                                        });
+                                    }
                                     if sound {
                                         let played = cx.update(|_| {
                                             shell.borrow().as_ref().is_some_and(|shell| {
@@ -1684,6 +1766,12 @@ fn main() {
                                         });
                                         println!("[alert] sound file={sound_file} played={played}");
                                     }
+                                } else {
+                                    cx.update(|cx| {
+                                        refresh_state.update(cx, |app, _| {
+                                            app.rollback_alert_show();
+                                        });
+                                    });
                                 }
                                 if mode.blinks_tray() {
                                     let blinked = cx.update(|_| {
@@ -1702,7 +1790,14 @@ fn main() {
                                     "[alert] test popup device={} level={}",
                                     payload.device, payload.battery
                                 );
-                                show_alert_surface(cx, &shell, &refresh_state).await;
+                                let shown = show_alert_surface(cx, &shell, &refresh_state).await;
+                                if !shown {
+                                    cx.update(|cx| {
+                                        refresh_state.update(cx, |app, _| {
+                                            app.rollback_alert_show();
+                                        });
+                                    });
+                                }
                                 if let Some(file) = sound {
                                     let played = shell
                                         .borrow()
@@ -1733,6 +1828,12 @@ fn main() {
                             }
                         }
                     }
+
+                    cx.update(|cx| {
+                        if let Some(shell) = shell.borrow_mut().as_mut() {
+                            shell.poll_resize(cx);
+                        }
+                    });
 
                     let detach = cx.update(|cx| {
                         shell
@@ -1899,7 +2000,34 @@ fn hide_with_motion(
         {
             return None;
         }
-        let flight = shell.borrow().as_ref().and_then(|s| s.flight(cx, id, true));
+        let candidate = {
+            let borrowed = shell.borrow();
+            borrowed.as_ref().and_then(|s| s.flight(cx, id, true))
+        };
+        // 收回目标必须真实可见：主窗可见、未最小化，且触发点中心的最上层窗口仍是主窗。
+        // 否则不画 capsule/landing，改走 fade_from + window_leave 的原地淡出。
+        let flight = candidate.filter(|f| {
+            if !crate::fluid::panel(id) {
+                return true;
+            }
+            let Some((main_hwnd, main_visible)) = shell
+                .borrow()
+                .as_ref()
+                .and_then(|s| s.main_surface())
+            else {
+                return false;
+            };
+            let point = (
+                (f.source[0] + f.source[2] * 0.5).round() as i32,
+                (f.source[1] + f.source[3] * 0.5).round() as i32,
+            );
+            // 设备库会盖满主窗，但它是从主窗胶囊展开的，关闭时按「添加设备」同样回飞。
+            if id == SurfaceId::Library {
+                vxe_win::hwnd::closing_target_visible_covered(main_hwnd, f.hwnd, main_visible, point)
+            } else {
+                vxe_win::hwnd::closing_target_visible_owned(main_hwnd, f.hwnd, main_visible, point)
+            }
+        });
         let handle = shell.borrow().as_ref().and_then(|s| s.motion_window(id));
         let landing = flight.and_then(|f| {
             let (hwnd, true) = shell.borrow().as_ref()?.main_surface()? else {
@@ -1907,12 +2035,6 @@ fn hide_with_motion(
             };
             services::theme_reveal::landing_backdrop(hwnd, f.source)
         });
-        if let (Some(f), Some(handle)) = (flight, handle) {
-            let _ = handle.update(cx, |_, window, cx| {
-                f.set_bounds(f.canvas(), window, cx);
-                vxe_win::hwnd::Surface::from_raw(f.hwnd).clear_shape();
-            });
-        }
         let generation = state.update(cx, |app, cx| {
             let generation = app.begin_window_leave(id);
             if let Some(motion) = app.window_motion.get_mut(&id) {
@@ -1926,6 +2048,64 @@ fn hide_with_motion(
             cx.notify();
             generation
         });
+        if let (Some(f), Some(handle)) = (flight, handle) {
+            let state_for_frame = state.clone();
+            let _ = handle.update(cx, |_, window, _cx| {
+                // Expand back to the flight canvas inside the frame callback so
+                // the first retract frame is drawn/presented right after the
+                // resize (resizing the swapchain outside a draw flashes blank).
+                window.on_next_frame(move |window, cx| {
+                    let current = {
+                        let app = state_for_frame.read(cx);
+                        app.is_current_motion(id, generation)
+                            && app
+                                .window_motion
+                                .get(&id)
+                                .is_some_and(|m| m.flight.is_some())
+                    };
+                    if !current {
+                        return;
+                    }
+                    let surface = vxe_win::hwnd::Surface::from_raw(f.hwnd);
+                    let canvas = f.canvas();
+                    let inset = surface.frame_inset().unwrap_or((0, 0));
+                    let target = [
+                        canvas[0],
+                        canvas[1],
+                        canvas[2] + inset.0,
+                        canvas[3] + inset.1,
+                    ];
+                    let cover = surface.outer_rect().and_then(|rect| {
+                        (rect.left != target[0] || rect.top != target[1])
+                            .then(|| {
+                                vxe_win::hwnd::SnapshotCover::capture_and_show([
+                                    rect.left,
+                                    rect.top,
+                                    rect.right - rect.left,
+                                    rect.bottom - rect.top,
+                                ])
+                            })
+                            .flatten()
+                    });
+                    if cover.is_some() {
+                        surface.hide_shape();
+                    }
+                    f.set_bounds(f.canvas(), window, cx);
+                    if cover.is_none() {
+                        surface.clear_shape();
+                    }
+                    if let Some(cover) = cover {
+                        let hwnd = f.hwnd;
+                        window.on_next_frame(move |_, _| {
+                            drop(cover);
+                            vxe_win::hwnd::Surface::from_raw(hwnd).clear_shape();
+                        });
+                    }
+                    window.refresh();
+                });
+                window.refresh();
+            });
+        }
         start_motion_ticker(cx, state);
         Some((generation, state.read(cx).window_motion[&id].duration_ms()))
     });
@@ -1994,7 +2174,9 @@ fn finish_leave(
         return;
     }
     if let Some(shell) = shell.borrow_mut().as_mut() {
-        if id == SurfaceId::Bg || app.window_motion[&id].flight.is_some() {
+        // Fluid panels are recreated fresh on every open: destroy them right away
+        // instead of leaving a hidden taskbar entry for the 5 s reaper.
+        if app.window_motion[&id].flight.is_some() || crate::fluid::panel(id) {
             shell.close_surface(cx, id);
         } else {
             shell.hide(id);
@@ -2061,28 +2243,15 @@ async fn show_surface(
 /// Attaches the GPU when the idle reaper detached it, then lets
 /// [`Shell::show_alert`] drop the previous hidden capsule (its NotificationView
 /// timeline has already settled) and open a fresh one for the queued payload.
-async fn show_alert_surface(cx: &mut AsyncApp, shell: &SharedShell, state: &Entity<AppState>) {
-    if !gpu_attached(shell) {
-        let attached = cx
-            .update(|cx| {
-                cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect()))
-            })
-            .await;
-        match attached {
-            Ok(()) => {
-                cx.update(|_| {
-                    if let Some(shell) = shell.borrow_mut().as_mut() {
-                        shell.on_attached();
-                    }
-                });
-            }
-            Err(error) => {
-                println!("[main] alert attach failed: {error:#}");
-                return;
-            }
-        }
+async fn show_alert_surface(
+    cx: &mut AsyncApp,
+    shell: &SharedShell,
+    state: &Entity<AppState>,
+) -> bool {
+    if !attach_windowing(cx, shell).await {
+        return false;
     }
-    cx.update(|cx| {
+    let opened = cx.update(|cx| {
         let was_preview = state.update(cx, |app, cx| {
             if app.scale_preview != Some(SurfaceId::Alert) {
                 return false;
@@ -2091,15 +2260,22 @@ async fn show_alert_surface(cx: &mut AsyncApp, shell: &SharedShell, state: &Enti
             cx.notify();
             true
         });
-        if let Some(shell) = shell.borrow_mut().as_mut() {
+        let opened = if let Some(shell) = shell.borrow_mut().as_mut() {
             if was_preview {
                 shell.hide_alert(cx);
             }
             shell.show_alert(cx);
-        }
+            shell.alert_first_frame().is_some()
+        } else {
+            false
+        };
         start_motion_ticker(cx, state);
+        opened
     });
-    println!("[main] opened alert (notification capsule)");
+    if opened {
+        println!("[main] opened alert (notification capsule)");
+    }
+    opened
 }
 
 #[cfg(test)]

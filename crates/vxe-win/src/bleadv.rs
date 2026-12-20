@@ -23,8 +23,29 @@ pub const PROFILE_ID: &str = "bleadv";
 pub const LINK: &str = "蓝牙";
 pub const LABEL: &str = "BLE 广播电量";
 
+/// 设备库用：AirPods Max（BLE 广播电量，单电池）。
+pub fn named_models() -> Vec<vxe_core::library::NamedChannelModel> {
+    use vxe_core::library::{DeviceKind, NamedChannelModel};
+    let codes = AIRPODS_MAX_MODELS
+        .iter()
+        .map(|model| format!("{model:04X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    vec![NamedChannelModel::new(
+        "苹果 Apple AirPods Max 耳机（BLE 广播）",
+        "苹果 Apple",
+        DeviceKind::Headset,
+        LINK,
+        Vec::new(),
+        format!("AirPods Max {codes} Lightning USB-C BLE 广播 电量 耳机"),
+        PROFILE_ID,
+    )]
+}
+
 /// Apple Continuity 厂商 ID。
 const APPLE_COMPANY_ID: u16 = 0x004C;
+/// AirPods Max 的 Continuity 型号号（Lightning / USB-C / 新款）。
+pub const AIRPODS_MAX_MODELS: [u16; 3] = [0x200A, 0x201F, 0x202D];
 /// 邻近配对（Proximity Pairing）包类型。
 const APPLE_PROXIMITY_TYPE: u8 = 0x07;
 /// 广播包超过这个秒数没更新就丢弃（设备走开或关机）。
@@ -86,10 +107,7 @@ fn parse_apple_continuity(payload: &[u8]) -> Option<TwsReading> {
     }
     if payload.len() >= 27
         && payload[1..3] == [0x19, 0x01]
-        && matches!(
-            u16::from_le_bytes([payload[3], payload[4]]),
-            0x200a | 0x201f | 0x202d
-        )
+        && AIRPODS_MAX_MODELS.contains(&u16::from_le_bytes([payload[3], payload[4]]))
     {
         let low = payload[6] & 0x0f;
         let high = payload[6] >> 4;
@@ -324,29 +342,31 @@ fn is_hex(byte: u8) -> bool {
     byte.is_ascii_hexdigit()
 }
 
-/// 从 BLE AEP 设备 ID（`"BluetoothLE#BluetoothLE00:11:22:33:44:55-…"`）里
-/// 抽出 12 位大写 MAC，和广播缓存的键一致。
+/// 从 BLE AEP 设备 ID（`"BluetoothLE#BluetoothLE<适配器 MAC>-<设备 MAC>"`）里
+/// 抽出 `-` 之后的设备 MAC（12 位大写），和广播缓存的键一致。
 fn mac_of_aep_id(id: &str) -> Option<String> {
-    let bytes = id.as_bytes();
-    for start in 0..bytes.len().saturating_sub(17) {
-        let run = &bytes[start..start + 17];
-        let ok = (0..6).all(|slot| {
-            let base = slot * 3;
-            is_hex(run[base])
-                && is_hex(run[base + 1])
-                && (slot == 5 || run[base + 2] == b':')
-        });
-        if ok {
-            let mut mac = String::with_capacity(12);
-            for slot in 0..6 {
-                let base = start + slot * 3;
-                mac.push(bytes[base].to_ascii_uppercase() as char);
-                mac.push(bytes[base + 1].to_ascii_uppercase() as char);
-            }
-            return Some(mac);
-        }
+    let (_, device_part) = id.split_once('-')?;
+    let bytes = device_part.as_bytes();
+    if bytes.len() < 17 {
+        return None;
     }
-    None
+    let run = &bytes[..17];
+    let ok = (0..6).all(|slot| {
+        let base = slot * 3;
+        is_hex(run[base])
+            && is_hex(run[base + 1])
+            && (slot == 5 || run[base + 2] == b':')
+    });
+    if !ok {
+        return None;
+    }
+    let mut mac = String::with_capacity(12);
+    for slot in 0..6 {
+        let base = slot * 3;
+        mac.push(bytes[base].to_ascii_uppercase() as char);
+        mac.push(bytes[base + 1].to_ascii_uppercase() as char);
+    }
+    Some(mac)
 }
 
 /// 系统已知的蓝牙设备 MAC（在位的经典/LE 节点 + 已配对的 LE 设备）。
@@ -383,10 +403,12 @@ fn known_addrs() -> HashSet<String> {
 
 /// 缓存里未过期的 TWS 读数（MAC、广播名、读数）；只列系统已知设备的广播。
 pub fn read_all() -> Vec<(String, Option<String>, TwsReading)> {
+    // WinRT enumeration can block for seconds; never hold the advertisement
+    // cache lock while it runs.
+    let known = known_addrs();
     let mut guard = lock_cache();
     let now = Instant::now();
     guard.retain(|_, entry| now.duration_since(entry.at) < STALE_AFTER);
-    let known = known_addrs();
     guard
         .iter()
         .filter(|(mac, _)| known.contains(&mac.to_uppercase()))
@@ -399,6 +421,37 @@ pub fn read_one(mac: &str) -> Option<TwsReading> {
     let guard = lock_cache();
     let entry = guard.get(mac)?;
     (Instant::now().duration_since(entry.at) < STALE_AFTER).then_some(entry.reading)
+}
+
+/// 诊断用：只读取 BLE 广播监听缓存中的目标 MAC 读数（不主动扫描/连接）。
+pub fn diagnose_target(addr: &str) -> crate::diag::TargetProbe {
+    use crate::diag::TargetProbe;
+    let want: String = addr
+        .chars()
+        .filter(|ch| ch.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if want.is_empty() {
+        return TargetProbe::offline("配置缺少蓝牙地址（bt_addr）");
+    }
+    match read_one(&want) {
+        Some(reading) => {
+            let detail = format!(
+                "BLE 广播监听缓存命中：左耳={:?} 右耳={:?} 充电盒={:?}（Apple/小米/Google 广播，被动监听无收发帧）",
+                reading.left, reading.right, reading.case
+            );
+            match reading.aggregate() {
+                Some(level) => TargetProbe::present(
+                    Ok(Some((level, false))),
+                    detail,
+                ),
+                None => TargetProbe::present(Ok(None), detail),
+            }
+        }
+        None => TargetProbe::offline(
+            "BLE 广播监听缓存未命中该 MAC（监听线程未采集到：设备离线/未广播/后台监听未启动）",
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -465,7 +518,7 @@ mod tests {
 
     #[test]
     fn airpods_max_offsets_only_the_headphones_battery() {
-        for model in [0x200A_u16, 0x201F, 0x202D] {
+        for model in super::AIRPODS_MAX_MODELS {
             let mut payload = packet(false, 6, 0, 0, 0b001);
             payload[1..3].copy_from_slice(&[0x19, 0x01]);
             payload[3..5].copy_from_slice(&model.to_le_bytes());
@@ -563,14 +616,20 @@ mod tests {
     }
 
     #[test]
-    fn aep_id_mac_parser_extracts_12_hex_uppercase() {
+    fn aep_id_mac_parser_extracts_the_device_mac_after_the_dash() {
         assert_eq!(
             mac_of_aep_id("BluetoothLE#BluetoothLE0A:1B:2C:3D:4E:5F-66:77:88:99:AA:BB"),
-            Some("0A1B2C3D4E5F".to_string())
+            Some("66778899AABB".to_string())
         );
         assert_eq!(
             mac_of_aep_id("BluetoothLE#BluetoothLE00:11:22:33:44:55-abcdef"),
-            Some("001122334455".to_string())
+            None,
+            "a trailing non-MAC segment is not the device MAC"
+        );
+        assert_eq!(
+            mac_of_aep_id("BluetoothLE#BluetoothLE00:11:22:33:44:55-1a:2b:3c:4d:5e:6f-extra"),
+            Some("1A2B3C4D5E6F".to_string()),
+            "the address right after the adapter dash is read as 17 chars"
         );
         assert_eq!(mac_of_aep_id("not-a-device-id"), None);
         assert_eq!(mac_of_aep_id("BluetoothLEDevice#"), None);

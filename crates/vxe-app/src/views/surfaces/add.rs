@@ -19,6 +19,8 @@
 //! channels polled by a 50 ms GPUI task, so the foreground thread never blocks.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -57,6 +59,7 @@ use crate::views::{AuxiliaryBackdrop, window_motion};
 // ---------------------------------------------------------------------------
 
 /// Design width.
+#[cfg(test)]
 pub const ADD_WIDTH: f32 = 459.0;
 /// Design height.
 pub const ADD_HEIGHT: f32 = 586.5;
@@ -69,6 +72,7 @@ pub const ADD_ROW_GAP: f32 = 5.1;
 /// Rows per page (`PER = 4`).
 pub const ADD_ROWS_PER_PAGE: usize = 4;
 /// Device list top offset.
+#[cfg(test)]
 pub const ADD_LIST_TOP: f32 = 91.8;
 /// Device list height: 4 × 45.9 + 3 × 5.1.
 pub const ADD_LIST_HEIGHT: f32 = 198.9;
@@ -231,11 +235,13 @@ pub fn model_choices(candidates: &[ModelChoice], model_id: &str, label: &str) ->
 }
 
 /// Index of `id` in `choices`, `None` when absent.
+#[cfg(test)]
 pub fn choice_index(choices: &[Choice], id: &str) -> Option<usize> {
     choices.iter().position(|choice| choice.id == id)
 }
 
 /// Protocol a picked model implies (row candidates first, then the catalog).
+#[cfg(test)]
 pub fn model_profile_for(
     candidates: &[ModelChoice],
     catalog: &[ModelChoice],
@@ -402,24 +408,37 @@ pub fn fresh_checked<'a>(
         .collect()
 }
 
+/// 共用 VID:PID 且候选协议不同时不自动套第一个候选，等用户点选型号。
+pub fn auto_model_choice(device: &DiscoveredDevice) -> Option<&ModelChoice> {
+    if device.shared_conflict {
+        None
+    } else {
+        device.model_candidates.first()
+    }
+}
+
 /// Fresh checked devices that still need a model pick before batch saving.
 ///
-/// Only the highlighted row can block (its picker may sit on the placeholder).
-/// Other checked rows resolve to their remembered pick or their first candidate
-/// in `save()`.
+/// The highlighted row blocks while its form sits on the placeholder; other
+/// checked rows block only when their model candidates use different wire
+/// protocols and no pick was remembered.
 pub fn unresolved_checked<'a>(
     scan: &'a [DiscoveredDevice],
     checked: &[String],
     config: &[Value],
     selected: Option<&str>,
     selected_needs_pick: bool,
+    model_picks: &HashMap<String, String>,
 ) -> Vec<&'a DiscoveredDevice> {
-    if !selected_needs_pick {
-        return Vec::new();
-    }
     fresh_checked(scan, checked, config)
         .into_iter()
-        .filter(|device| Some(device.id.as_str()) == selected)
+        .filter(|device| {
+            if Some(device.id.as_str()) == selected {
+                selected_needs_pick
+            } else {
+                device.shared_conflict && !model_picks.contains_key(&device.id)
+            }
+        })
         .collect()
 }
 
@@ -787,6 +806,19 @@ fn now_ms() -> f64 {
 // View
 // ---------------------------------------------------------------------------
 
+/// 自动探测工作线程回传的事件：进度与单接口结果。
+enum ProbeEvent {
+    Progress {
+        index: usize,
+        done: usize,
+        total: usize,
+    },
+    Finished {
+        unknown: UnknownHid,
+        result: Result<ProbeResult, String>,
+    },
+}
+
 /// The add-device root view.
 pub struct AddView {
     state: Entity<AppState>,
@@ -829,10 +861,18 @@ pub struct AddView {
     menu_ticker: bool,
     scan_rx: Option<Receiver<ScanOutcome>>,
     detect_rx: Option<Receiver<DetectResult>>,
-    probe_rx: Option<Receiver<Vec<(UnknownHid, Result<ProbeResult, String>)>>>,
+    probe_rx: Option<Receiver<ProbeEvent>>,
+    /// 取消自动探测：置位后各接口线程不再派发新模板。
+    probe_cancel: Option<Arc<AtomicBool>>,
+    probe_workers: usize,
+    probe_finished: usize,
+    /// 每个未知接口的 (已完成组数, 总组数)。
+    probe_progress: Vec<Option<(usize, usize)>>,
+    probe_results: Vec<(UnknownHid, Result<ProbeResult, String>)>,
     name_field: Entity<TextField>,
     picker_search_field: Entity<TextField>,
     backdrop: AuxiliaryBackdrop,
+    resize_gate: crate::views::ResizeBakeGate,
     _state_observation: Subscription,
 }
 
@@ -915,9 +955,15 @@ impl AddView {
             scan_rx: None,
             detect_rx: None,
             probe_rx: None,
+            probe_cancel: None,
+            probe_workers: 0,
+            probe_finished: 0,
+            probe_progress: Vec::new(),
+            probe_results: Vec::new(),
             name_field,
             picker_search_field,
             backdrop: AuxiliaryBackdrop::default(),
+            resize_gate: crate::views::ResizeBakeGate::new(),
             _state_observation: observation,
         };
         // The window scans as soon as it opens (`add-open`); do the same on
@@ -935,11 +981,6 @@ impl AddView {
         })
         .detach();
         view
-    }
-
-    /// Current add/update mode.
-    pub fn mode(&self) -> AddMode {
-        self.mode
     }
 
     fn selected_device(&self) -> Option<&DiscoveredDevice> {
@@ -979,11 +1020,6 @@ impl AddView {
         self.has_model_choices() && self.model.trim().is_empty()
     }
 
-    fn model_profile(&self, id: &str) -> Option<String> {
-        let device = self.selected_device()?;
-        model_profile_for(&device.model_candidates, &self.models, id)
-    }
-
     fn protocol_rows(&self) -> Vec<Choice> {
         protocol_choices(&self.profiles)
     }
@@ -1017,6 +1053,7 @@ impl AddView {
         self.auto_check_pending = false;
         self.status = None;
         self.probe = None;
+        self.unknown_report = None;
         self.picker = None;
         self.selected = None;
         self.checked.clear();
@@ -1108,36 +1145,116 @@ impl AddView {
         }
         let unknowns = self.unknowns.clone();
         let dirs = refresh::profile_dirs();
-        let (sender, receiver) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("vxe-add-probe".to_owned())
-            .spawn(move || {
-                let results: Vec<(UnknownHid, Result<ProbeResult, String>)> = unknowns
-                    .into_iter()
-                    .map(|unknown| {
-                        let result = discover::probe_unknown(&dirs, &unknown);
-                        (unknown, result)
-                    })
-                    .collect();
-                let _ = sender.send(results);
-            });
-        match spawned {
-            Ok(_) => {
-                self.probing_unknown = true;
-                self.unknown_report = None;
-                self.status = None;
-                self.probe_rx = Some(receiver);
-                println!(
-                    "[add] unknown probe requested ({} interfaces)",
-                    self.unknowns.len()
-                );
-                self.pump(cx);
-            }
-            Err(error) => {
-                self.status = Some(format!("探测线程不可用：{error}"));
-                cx.notify();
+        let (sender, receiver) = mpsc::channel::<ProbeEvent>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut workers = 0usize;
+        let mut spawn_error = None;
+        // 并行只允许跨不同未知接口；同接口的模板在各自线程内串行轮试。
+        for (index, unknown) in unknowns.into_iter().enumerate() {
+            let progress_tx = sender.clone();
+            let done_tx = sender.clone();
+            let dirs = dirs.clone();
+            let cancel_flag = Arc::clone(&cancel);
+            let spawned = std::thread::Builder::new()
+                .name(format!("vxe-add-probe-{index}"))
+                .spawn(move || {
+                    let result = discover::probe_unknown_with(
+                        &dirs,
+                        &unknown,
+                        &cancel_flag,
+                        |done, total| {
+                            let _ = progress_tx.send(ProbeEvent::Progress {
+                                index,
+                                done,
+                                total,
+                            });
+                        },
+                    );
+                    let _ = done_tx.send(ProbeEvent::Finished { unknown, result });
+                });
+            match spawned {
+                Ok(_) => workers += 1,
+                Err(error) => {
+                    spawn_error = Some(error);
+                    break;
+                }
             }
         }
+        drop(sender);
+        if workers == 0 {
+            self.status = Some(format!(
+                "探测线程不可用：{}",
+                spawn_error.map(|error| error.to_string()).unwrap_or_default()
+            ));
+            cx.notify();
+            return;
+        }
+        self.probing_unknown = true;
+        self.unknown_report = None;
+        self.status = None;
+        self.probe_cancel = Some(cancel);
+        self.probe_workers = workers;
+        self.probe_finished = 0;
+        self.probe_progress = vec![None; self.unknowns.len()];
+        self.probe_results.clear();
+        self.probe_rx = Some(receiver);
+        println!(
+            "[add] unknown probe requested ({} interfaces, {} workers)",
+            self.unknowns.len(),
+            workers
+        );
+        self.pump(cx);
+    }
+
+    fn cancel_probe_unknown(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.probe_cancel {
+            cancel.store(true, Ordering::Relaxed);
+            println!("[add] unknown probe cancel requested");
+            cx.notify();
+        }
+    }
+
+    /// 所有接口线程结束后汇总结果并收尾。
+    fn finish_probe(&mut self, cx: &mut Context<Self>) {
+        let was_cancelled = self
+            .probe_cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed));
+        self.probing_unknown = false;
+        self.probe_rx = None;
+        self.probe_cancel = None;
+        self.probe_workers = 0;
+        self.probe_finished = 0;
+        self.probe_progress.clear();
+        let results = std::mem::take(&mut self.probe_results);
+        let mut ok = 0usize;
+        for (unknown, result) in results {
+            let Ok(probe) = result else {
+                continue;
+            };
+            if !probe.ok {
+                continue;
+            }
+            ok += 1;
+            self.adopt_probe(&unknown, &probe);
+        }
+        let failed = self.unknowns.len().saturating_sub(ok);
+        self.unknown_report = Some(if ok > 0 {
+            format!(
+                "已适配 {ok} 台{}",
+                if failed > 0 {
+                    format!("，未识别 {failed} 台")
+                } else {
+                    String::new()
+                }
+            )
+        } else if was_cancelled {
+            "已取消自动探测".to_owned()
+        } else {
+            "未识别出电量协议（可抓包后手动写协议）".to_owned()
+        });
+        println!("[add] unknown probe finished: {ok} recognized");
+        cx.notify();
     }
 
     /// Poll every worker channel until none is left; never blocks the UI thread.
@@ -1241,42 +1358,41 @@ impl AddView {
             }
         }
         if let Some(receiver) = self.probe_rx.take() {
-            match receiver.try_recv() {
-                Ok(results) => {
-                    self.probing_unknown = false;
-                    let mut ok = 0usize;
-                    for (unknown, result) in results {
-                        let Ok(probe) = result else {
-                            continue;
-                        };
-                        if !probe.ok {
-                            continue;
+            let mut disconnected = false;
+            loop {
+                match receiver.try_recv() {
+                    Ok(ProbeEvent::Progress { index, done, total }) => {
+                        if let Some(slot) = self.probe_progress.get_mut(index) {
+                            *slot = Some((done, total));
                         }
-                        ok += 1;
-                        self.adopt_probe(&unknown, &probe);
+                        changed = true;
                     }
-                    let failed = self.unknowns.len().saturating_sub(ok);
-                    self.unknown_report = Some(if ok > 0 {
-                        format!(
-                            "已适配 {ok} 台{}",
-                            if failed > 0 {
-                                format!("，未识别 {failed} 台")
-                            } else {
-                                String::new()
-                            }
-                        )
-                    } else {
-                        "未识别出电量协议（可抓包后手动写协议）".to_owned()
-                    });
-                    println!("[add] unknown probe finished: {ok} recognized");
-                    changed = true;
+                    Ok(ProbeEvent::Finished { unknown, result }) => {
+                        self.probe_results.push((unknown, result));
+                        self.probe_finished += 1;
+                        changed = true;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
-                Err(TryRecvError::Empty) => self.probe_rx = Some(receiver),
-                Err(TryRecvError::Disconnected) => {
-                    self.probing_unknown = false;
-                    self.status = Some("探测线程异常结束".to_owned());
-                    changed = true;
-                }
+            }
+            if self.probe_finished >= self.probe_workers {
+                self.finish_probe(cx);
+                changed = true;
+            } else if disconnected {
+                self.status = Some("探测线程异常结束".to_owned());
+                self.probe_results.clear();
+                self.probing_unknown = false;
+                self.probe_cancel = None;
+                self.probe_workers = 0;
+                self.probe_finished = 0;
+                self.probe_progress.clear();
+                changed = true;
+            } else {
+                self.probe_rx = Some(receiver);
             }
         }
         changed
@@ -1297,7 +1413,7 @@ impl AddView {
                 unknown.vid.to_lowercase(),
                 unknown.pid.to_lowercase()
             ),
-            label: format!("自动适配 {}:{}", unknown.vid, unknown.pid),
+            label: format!("未知设备 {}:{}", unknown.vid, unknown.pid),
             vid: unknown.vid.clone(),
             pid: unknown.pid.clone(),
             wired_pid: String::new(),
@@ -1310,6 +1426,7 @@ impl AddView {
             model: String::new(),
             model_label: String::new(),
             model_candidates: Vec::new(),
+            shared_conflict: false,
             instance: String::new(),
             hit: true,
             level: probe.level,
@@ -1419,9 +1536,9 @@ impl AddView {
         self.model = model;
         self.link = link;
         self.protocol_editing = false;
-        // 共用 VID:PID 时候选不止一台：默认先选第一台，不用每次手动挑型号。
+        // 共用 VID:PID 且候选协议不同：等用户点选型号；协议等价时默认取第一台。
         if self.model.trim().is_empty()
-            && let Some(first) = device.model_candidates.first()
+            && let Some(first) = auto_model_choice(&device)
         {
             self.apply_model_choice(first);
             // 自动识别出型号时，旧复合协议名（如 "VXE V3 NK / R1 Nearlink 鼠标"）改成具体型号名。
@@ -1529,9 +1646,9 @@ impl AddView {
         self.model = device.model.clone();
         self.link = device.link.clone();
         self.protocol_editing = false;
-        // 与 `select_device` 一致：共用 VID:PID 时默认取第一个候选。
+        // 与 `select_device` 一致：共用 VID:PID 且协议冲突时不自动取第一个候选。
         if self.model.trim().is_empty()
-            && let Some(first) = device.model_candidates.first()
+            && let Some(first) = auto_model_choice(&device)
         {
             self.apply_model_choice(first);
             self.draft_name = first.label.clone();
@@ -1675,6 +1792,7 @@ impl AddView {
                 &config,
                 self.selected.as_deref(),
                 self.model_needs_pick(),
+                &self.model_picks,
             )
             .is_empty()
             {
@@ -1700,8 +1818,8 @@ impl AddView {
                         }
                         _ => "mouse".to_owned(),
                     };
-                    // 共用接收器的设备：优先用它记住/点选的型号，否则默认第一个候选
-                    // （与选中设备的默认一致），这样多台一起勾选也能一次添加。
+                    // 共用接收器的设备：优先用记住/点选的型号；协议等价时才兜底
+                    // 第一个候选。协议冲突且没选过的设备已由 unresolved_checked 拦住。
                     if model.trim().is_empty()
                         && let Some(choice) = self
                             .model_picks
@@ -1712,7 +1830,7 @@ impl AddView {
                                     .iter()
                                     .find(|choice| &choice.id == id)
                             })
-                            .or_else(|| fresh_device.model_candidates.first())
+                            .or_else(|| auto_model_choice(fresh_device))
                     {
                         model = choice.id.clone();
                         if !choice.profile.is_empty() {
@@ -1827,21 +1945,54 @@ impl Render for AddView {
         if self.state.read(cx).awaiting_panel_bounds(SurfaceId::Add) {
             return div().size_full();
         }
-        let (theme, unknown_count, motion) = {
+        let (theme, unknown_count, motion, minimal) = {
             let app = self.state.read(cx);
+            let minimal = crate::views::minimal_style::is_minimal(&app.store);
+            crate::views::minimal_style::sync_button_motion(minimal);
+            let theme = if minimal {
+                Theme::minimal(app.theme)
+            } else {
+                Theme::from_id(app.theme)
+            };
             (
-                Theme::from_id(app.theme),
+                theme,
                 self.unknowns.len(),
                 window_motion::panel_frame(app, SurfaceId::Add, window),
+                minimal,
             )
         };
         let tokens = theme.tokens;
         let metrics = window_motion::metrics(Metrics::default(), &motion);
         let style = ControlStyle::new(theme, metrics);
-        let (backdrop, label) =
-            self.backdrop
-                .panel_texture(theme, window, self.state.read(cx), motion, ADD_RADIUS);
+        let settled = self.resize_gate.settled(motion.panel_size(window), cx);
+        let (backdrop, label) = if minimal {
+            let pal = crate::views::minimal_style::pal(theme.id);
+            (
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(metrics.s(ADD_RADIUS)))
+                    .bg(pal.surface),
+                None,
+            )
+        } else {
+            self.backdrop.panel_texture(
+                theme,
+                window,
+                self.state.read(cx),
+                motion,
+                ADD_RADIUS,
+                settled,
+            )
+        };
         let window_size = motion.panel_size(window);
+        // Extra height beyond the 459×586.5 design grows the device list; a
+        // shorter window scrolls the form between the fixed header and footer.
+        let panel_height = window_size.1;
+        let extra_h = (panel_height - ADD_HEIGHT).max(0.0);
+        let list_h = ADD_LIST_HEIGHT + extra_h;
+        let rows_per_page = add_rows_per_page(panel_height);
+        let footer_mb = (panel_height - (ADD_FOOTER_TOP + ADD_FOOTER_HEIGHT)).clamp(8.0, 37.5);
         let ink: Hsla = tokens.ink().into();
         let ink2: Hsla = tokens.ink2().into();
         let ink3: Hsla = tokens.ink3().into();
@@ -1892,24 +2043,23 @@ impl Render for AddView {
 
         let (rows, _config) = self.list_rows(cx);
         let total = rows.len();
-        if total <= ADD_ROWS_PER_PAGE {
+        if total <= rows_per_page {
             self.offset = 0;
         } else {
-            self.offset = self.offset.min(total - ADD_ROWS_PER_PAGE);
+            self.offset = self.offset.min(total - rows_per_page);
         }
         let page: Vec<AddRow> = rows
             .iter()
             .skip(self.offset)
-            .take(ADD_ROWS_PER_PAGE)
+            .take(rows_per_page)
             .cloned()
             .collect();
 
         // ----- header -----------------------------------------------------
         let header = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
+            .relative()
+            .flex_none()
+            .w_full()
             .h(px(metrics.s(59.5)))
             .when(!motion.transitioning(), |el| {
                 el.on_mouse_down(gpui::MouseButton::Left, crate::shell::drag_caption)
@@ -1930,7 +2080,9 @@ impl Render for AddView {
                     .absolute()
                     .top(px(metrics.s(43.35)))
                     .left(px(metrics.s(ADD_PAD_X)))
-                    .when(motion.transitioning(), |el| el.whitespace_nowrap())
+                    .right(px(metrics.s(ADD_PAD_X)))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .child(text_el(
                         self.mode.subtitle(),
                         TextSpec::new(FONT_BODY, 12.325, FontWeight::NORMAL),
@@ -1963,42 +2115,42 @@ impl Render for AddView {
         let rescan_entity = entity.clone();
         let rescan = div()
             .id("add-rescan")
-            .absolute()
-            .top(px(metrics.s(68.0)))
-            .right(px(metrics.s(ADD_PAD_X)))
-            .h(px(metrics.s(22.1)))
+            .h(px(metrics.s(16.0)))
             .flex()
             .items_center()
             .text_color(rescan_color)
             .font_family(FONT_BODY)
-            .text_size(px(11.05))
+            .text_size(px(12.75))
             .font_weight(FontWeight::BOLD)
             .when(busy, |el| el.opacity(0.5))
             .when(!busy, |el| {
-                el.cursor_pointer().on_click(move |_, _, cx| {
-                    rescan_entity.update(cx, |view, cx| view.start_scan(cx));
-                })
+                el.cursor_pointer()
+                    .hover(move |el| el.text_color(ink))
+                    .on_click(move |_, _, cx| {
+                        rescan_entity.update(cx, |view, cx| view.start_scan(cx));
+                    })
             })
             .child(if self.scanning {
                 "扫描中…"
             } else {
                 "重新扫描"
             });
-
-        let rescan = if busy {
-            rescan.into_any_element()
-        } else {
-            rescan.press_feedback().into_any_element()
-        };
-        let section_head = div()
-            .absolute()
-            .top(px(metrics.s(71.4)))
-            .left(px(metrics.s(ADD_PAD_X)))
-            .child(text_el(
-                "本机设备",
-                TextSpec::new(FONT_BODY, 12.75, FontWeight::BOLD),
-                ink,
-            ));
+        let section_head = div().child(text_el(
+            "本机设备",
+            TextSpec::new(FONT_BODY, 12.75, FontWeight::BOLD),
+            ink,
+        ));
+        let section_row = div()
+            .flex_none()
+            .w_full()
+            .h(px(metrics.s(16.0)))
+            .mt(px(metrics.s(11.9)))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(metrics.s(12.0)))
+            .child(section_head)
+            .child(rescan);
 
         // ----- list -------------------------------------------------------
         let list = if self.scanning || page.is_empty() {
@@ -2013,11 +2165,10 @@ impl Render for AddView {
             let empty_entity = entity.clone();
             div()
                 .id("add-empty-list")
-                .absolute()
-                .top(px(metrics.s(ADD_LIST_TOP)))
-                .left(px(metrics.s(ADD_PAD_X)))
-                .right(px(metrics.s(ADD_PAD_X)))
-                .h(px(metrics.s(ADD_LIST_HEIGHT)))
+                .flex_none()
+                .w_full()
+                .mt(px(metrics.s(4.4)))
+                .h(px(metrics.s(list_h)))
                 .rounded(px(metrics.s(tokens.r_tile())))
                 .border_1()
                 .border_color(tokens.color("card-line"))
@@ -2097,23 +2248,23 @@ impl Render for AddView {
             let page_total = total;
             div()
                 .id("add-list")
-                .absolute()
-                .top(px(metrics.s(ADD_LIST_TOP)))
-                .left(px(metrics.s(ADD_PAD_X)))
-                .right(px(metrics.s(ADD_PAD_X)))
-                .h(px(metrics.s(ADD_LIST_HEIGHT)))
+                .flex_none()
+                .w_full()
+                .mt(px(metrics.s(4.4)))
+                .h(px(metrics.s(list_h)))
                 .flex()
                 .flex_col()
                 .gap(px(metrics.s(ADD_ROW_GAP)))
                 .on_scroll(move |event, _, cx| {
                     let delta = scroll_delta_px(event.delta);
-                    if delta == 0.0 || page_total <= ADD_ROWS_PER_PAGE {
+                    if delta == 0.0 || page_total <= rows_per_page {
                         return;
                     }
+                    cx.stop_propagation();
                     let step = if delta < 0.0 { -1i32 } else { 1i32 };
                     list_entity.update(cx, |view, cx| {
                         let next = (view.offset as i32 + step)
-                            .clamp(0, (page_total - ADD_ROWS_PER_PAGE) as i32);
+                            .clamp(0, (page_total - rows_per_page) as i32);
                         if next as usize != view.offset {
                             view.offset = next as usize;
                             cx.notify();
@@ -2159,28 +2310,14 @@ impl Render for AddView {
             ink3
         };
 
-        let selector_label = div()
-            .absolute()
-            .top(px(metrics.s(300.0)))
-            .left(px(metrics.s(ADD_PAD_X)))
-            .child(text_el(
-                kind.selector_label(),
-                TextSpec::new(FONT_BODY, 12.75, FontWeight::BOLD),
-                ink,
-            ));
-
         let toggle = self.has_model_choices().then(|| {
             let toggle_entity = entity.clone();
             div()
                 .id("add-protocol-toggle")
-                .absolute()
-                .top(px(metrics.s(300.0)))
-                .left(px(metrics.s(95.2)))
-                .h(px(metrics.s(15.3)))
                 .cursor_pointer()
                 .text_color(accent)
                 .font_family(FONT_BODY)
-                .text_size(px(11.05))
+                .text_size(px(12.75))
                 .font_weight(FontWeight::BOLD)
                 .hover(move |el| el.text_color(ink))
                 .on_click(move |_, _, cx| {
@@ -2196,67 +2333,101 @@ impl Render for AddView {
                 } else {
                     "更改协议"
                 })
-                .press_feedback()
         });
 
-        let unknown_entity = entity.clone();
-        let unknown_color = if self.probing_unknown || unknown_count == 0 {
-            ink3
+        let (probe_done, probe_total) = self
+            .probe_progress
+            .iter()
+            .filter_map(|slot| *slot)
+            .fold((0usize, 0usize), |(done, total), (item_done, item_total)| {
+                (done + item_done, total + item_total)
+            });
+        let probe_action_label = if self.probing_unknown {
+            if probe_total > 0 {
+                format!("探测中 {probe_done}/{probe_total} · 取消")
+            } else {
+                "探测中 · 取消".to_owned()
+            }
         } else {
-            accent
+            format!("未知 {unknown_count} · 自动探测")
         };
-        let probe = div()
-            .absolute()
-            .top(px(metrics.s(300.0)))
-            .right(px(metrics.s(ADD_PAD_X)))
+        let unknown_entity = entity.clone();
+        let unknown_link = (unknown_count > 0).then(|| {
+            div()
+                .id("add-probe-unknown")
+                .min_w(px(0.0))
+                .truncate()
+                .cursor_pointer()
+                .text_color(accent)
+                .font_family(FONT_BODY)
+                .text_size(px(12.75))
+                .font_weight(FontWeight::BOLD)
+                .hover(move |el| el.text_color(ink))
+                .on_click(move |_, _, cx| {
+                    unknown_entity.update(cx, |view, cx| {
+                        if view.probing_unknown {
+                            view.cancel_probe_unknown(cx);
+                        } else {
+                            view.run_probe_unknown(cx);
+                        }
+                    });
+                })
+                .child(probe_action_label)
+        });
+        let status_row = div()
+            .id("add-status-row")
+            .flex_none()
+            .w_full()
+            .mt(px(metrics.s(9.3)))
+            .h(px(metrics.s(22.0)))
             .flex()
             .items_center()
-            .gap(px(metrics.s(6.8)))
-            .when(unknown_count > 0, |el| {
-                let probe = div()
-                    .id("add-probe-unknown")
-                    .flex()
-                    .items_center()
-                    .text_color(unknown_color)
-                    .font_family(FONT_BODY)
-                    .text_size(px(11.05))
-                    .font_weight(FontWeight::BOLD)
-                    .when(!self.probing_unknown, |el| {
-                        el.cursor_pointer().on_click(move |_, _, cx| {
-                            unknown_entity.update(cx, |view, cx| view.run_probe_unknown(cx));
-                        })
-                    })
-                    .when(self.probing_unknown, |el| el.opacity(0.5))
-                    .child(if self.probing_unknown {
-                        "探测中…".to_owned()
-                    } else {
-                        format!("未知 {unknown_count} · 自动探测")
-                    });
-                if self.probing_unknown {
-                    el.child(probe)
-                } else {
-                    el.child(probe.press_feedback())
-                }
-            })
-            .when_some(self.unknown_report.clone(), |el, report| {
-                el.child(div().max_w(px(metrics.s(140.0))).truncate().child(text_el(
-                    report,
-                    TextSpec::new(FONT_BODY, 11.05, FontWeight::NORMAL),
-                    ink3,
-                )))
-            })
+            .justify_between()
+            .gap(px(metrics.s(12.0)))
             .child(
                 div()
                     .flex_none()
-                    .size(px(metrics.s(5.95)))
-                    .rounded_full()
-                    .bg(probe_color),
+                    .flex()
+                    .items_center()
+                    .gap(px(metrics.s(15.3)))
+                    .child(text_el(
+                        kind.selector_label(),
+                        TextSpec::new(FONT_BODY, 12.75, FontWeight::BOLD),
+                        ink,
+                    ))
+                    .children(toggle),
             )
-            .child(div().max_w(px(metrics.s(130.0))).truncate().child(text_el(
-                probe_text,
-                TextSpec::new(FONT_BODY, 11.9, FontWeight::BOLD),
-                probe_color,
-            )));
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(metrics.s(6.8)))
+                    .children(unknown_link)
+                    .when_some(self.unknown_report.clone(), |el, report| {
+                        el.child(div().flex_1().min_w(px(0.0)).truncate().child(text_el(
+                            report,
+                            TextSpec::new(FONT_BODY, 12.75, FontWeight::BOLD),
+                            ink3,
+                        )))
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(metrics.s(5.95)))
+                            .rounded_full()
+                            .bg(probe_color),
+                    )
+                    .child(div().min_w(px(0.0)).max_w(px(metrics.s(150.0))).truncate().child(
+                        text_el(
+                            probe_text,
+                            TextSpec::new(FONT_BODY, 12.75, FontWeight::BOLD),
+                            probe_color,
+                        ),
+                    )),
+            );
 
         let selector_entity = entity.clone();
         // 原型 `pselect__trigger`：独立胶囊触发钮，展开标识贴在胶囊右缘
@@ -2339,10 +2510,9 @@ impl Render for AddView {
         );
 
         let selector_card = div()
-            .absolute()
-            .top(px(metrics.s(329.2)))
-            .left(px(metrics.s(ADD_PAD_X)))
-            .right(px(metrics.s(ADD_PAD_X)))
+            .flex_none()
+            .w_full()
+            .mt(px(metrics.s(7.2)))
             .h(px(metrics.s(44.0)))
             .px(px(metrics.s(8.0)))
             .flex()
@@ -2355,39 +2525,41 @@ impl Render for AddView {
             .child(selector)
             .child(test_read);
 
-        let name_label = div()
-            .absolute()
-            .top(px(metrics.s(386.4)))
-            .left(px(metrics.s(ADD_PAD_X)))
-            .child(text_el(
-                "名称",
-                TextSpec::new(FONT_BODY, 12.75, FontWeight::BOLD),
-                ink,
-            ));
+        let name_label = div().child(text_el(
+            "名称",
+            TextSpec::new(FONT_BODY, 12.75, FontWeight::BOLD),
+            ink,
+        ));
         let reset_link = self.existing_id(cx).is_some().then(|| {
             let reset_entity = entity.clone();
             div()
                 .id("add-reset-recognized")
-                .absolute()
-                .top(px(metrics.s(386.4)))
-                .right(px(metrics.s(ADD_PAD_X)))
                 .cursor_pointer()
                 .text_color(accent)
                 .font_family(FONT_BODY)
-                .text_size(px(11.05))
+                .text_size(px(12.75))
                 .font_weight(FontWeight::BOLD)
                 .hover(move |el| el.text_color(ink))
                 .on_click(move |_, window, cx| {
                     reset_entity.update(cx, |view, cx| view.reset_recognized(window, cx));
                 })
                 .child("重置为识别结果")
-                .press_feedback()
         });
+        let name_row = div()
+            .flex_none()
+            .w_full()
+            .mt(px(metrics.s(13.2)))
+            .h(px(metrics.s(16.0)))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(metrics.s(12.0)))
+            .child(name_label)
+            .children(reset_link);
         let name_box = div()
-            .absolute()
-            .top(px(metrics.s(415.6)))
-            .left(px(metrics.s(ADD_PAD_X)))
-            .right(px(metrics.s(ADD_PAD_X)))
+            .flex_none()
+            .w_full()
+            .mt(px(metrics.s(13.2)))
             .h(px(metrics.s(44.0)))
             .child(self.name_field.clone());
 
@@ -2397,7 +2569,7 @@ impl Render for AddView {
             ink,
             metrics,
         )
-        .top(px(metrics.s(472.8)));
+        .mt(px(metrics.s(13.2)));
 
         let save_entity = entity.clone();
         let footer_status = self.status.clone();
@@ -2410,15 +2582,16 @@ impl Render for AddView {
             &config_snapshot,
             self.selected.as_deref(),
             self.model_needs_pick(),
+            &self.model_picks,
         )
         .len();
         let page_hint = {
             let mut parts: Vec<String> = Vec::new();
-            if total > ADD_ROWS_PER_PAGE {
+            if total > rows_per_page {
                 parts.push(format!(
                     "滚轮翻页 · {}-{} / {total}",
                     self.offset + 1,
-                    (self.offset + ADD_ROWS_PER_PAGE).min(total)
+                    (self.offset + rows_per_page).min(total)
                 ));
             }
             if !self.checked.is_empty() {
@@ -2457,10 +2630,7 @@ impl Render for AddView {
                 self.model_needs_pick()
             };
         let footer = div()
-            .absolute()
-            .top(px(metrics.s(ADD_FOOTER_TOP)))
-            .left(px(metrics.s(ADD_PAD_X)))
-            .right(px(metrics.s(ADD_PAD_X)))
+            .w_full()
             .h(px(metrics.s(ADD_FOOTER_HEIGHT)))
             .flex()
             .items_center()
@@ -2498,6 +2668,15 @@ impl Render for AddView {
             ));
 
         // ----- choice popover --------------------------------------------
+        // Taller windows keep the picker just above the selector card; shorter
+        // windows anchor it above the pinned footer and cap its height.
+        let picker_bottom_offset = if panel_height >= ADD_HEIGHT {
+            ADD_HEIGHT - PICKER_BOTTOM
+        } else {
+            60.0
+        };
+        let max_panel_h =
+            (panel_height - picker_bottom_offset - 8.0).max(PICKER_SEARCH_H + PICKER_ROW_H);
         let mut picker_layer: Vec<AnyElement> = Vec::new();
         if let Some(kind) = self.picker {
             let rows_choices = match kind {
@@ -2529,8 +2708,9 @@ impl Render for AddView {
             if groups.is_empty() {
                 content_rows += 1;
             }
+            let max_body_h = (max_panel_h - PICKER_SEARCH_H).min(PICKER_HEIGHT - PICKER_SEARCH_H);
             let body_h = ((content_rows as f32 * PICKER_ROW_H) + 10.2)
-                .clamp(PICKER_ROW_H, PICKER_HEIGHT - PICKER_SEARCH_H);
+                .clamp(PICKER_ROW_H, max_body_h.max(PICKER_ROW_H));
             self.picker_scroll.viewport_height = body_h;
             self.picker_scroll.content_height = content_rows as f32 * PICKER_ROW_H + 10.2;
             self.picker_scroll.clamp_offset();
@@ -2742,7 +2922,7 @@ impl Render for AddView {
             let panel_h = PICKER_SEARCH_H + body_h;
             let panel = div()
                 .absolute()
-                .top(px(metrics.s(PICKER_BOTTOM - panel_h)))
+                .bottom(px(metrics.s(picker_bottom_offset)))
                 .left(px(metrics.s(ADD_PAD_X)))
                 .right(px(metrics.s(ADD_PAD_X)))
                 .h(px(metrics.s(panel_h)))
@@ -2773,6 +2953,42 @@ impl Render for AddView {
             picker_layer.push(panel.into_any_element());
         }
 
+        let form = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .px(px(metrics.s(ADD_PAD_X)))
+            .child(section_row)
+            .child(list)
+            .child(status_row)
+            .child(selector_card)
+            .child(name_row)
+            .child(name_box)
+            .child(icon_row);
+        let footer_wrap = div()
+            .flex_none()
+            .w_full()
+            .px(px(metrics.s(ADD_PAD_X)))
+            .pt(px(metrics.s(13.3)))
+            .pb(px(metrics.s(footer_mb)))
+            .child(footer);
+        let column = div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .id("add-form-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(form),
+            )
+            .child(footer_wrap);
+
         window_motion::wrap_panel(
             self.state.read(cx),
             SurfaceId::Add,
@@ -2786,19 +3002,7 @@ impl Render for AddView {
                     el.bg(tokens.color("bg").opacity(motion.texture_opacity()))
                 })
                 .child(backdrop)
-                .child(motion.group(0, header))
-                .child(motion.group(0, rescan))
-                .child(motion.group(0, section_head))
-                .child(motion.group(1, list))
-                .child(motion.group(2, selector_label))
-                .children(toggle.map(|child| motion.group(2, child)))
-                .child(motion.group(2, probe))
-                .child(motion.group(2, selector_card))
-                .child(motion.group(3, name_label))
-                .children(reset_link.map(|child| motion.group(3, child)))
-                .child(motion.group(3, name_box))
-                .child(motion.group(3, icon_row))
-                .child(motion.group(2, footer))
+                .child(motion.group(0, column))
                 .children(picker_layer),
             &motion,
             metrics,
@@ -2911,7 +3115,7 @@ fn device_row_element(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(device_icon(ui_device_icon(row.icon), metrics.s(18.7), ink)),
+                .child(device_icon(ui_device_icon(row.icon), metrics.s(20.0), ink)),
         )
         .child(
             div()
@@ -2963,6 +3167,19 @@ fn device_row_element(
         .press_feedback()
 }
 
+/// Device-list rows visible for a panel height: four design rows plus any
+/// extra window height, capped so the list stays a manageable page.
+fn add_rows_per_page(panel_h: f32) -> usize {
+    let extra = (panel_h - ADD_HEIGHT).max(0.0);
+    let list_h = ADD_LIST_HEIGHT + extra;
+    let rows = ((list_h + ADD_ROW_GAP) / (ADD_ROW_HEIGHT + ADD_ROW_GAP)).floor();
+    if rows.is_finite() {
+        (rows as usize).clamp(ADD_ROWS_PER_PAGE, 12)
+    } else {
+        ADD_ROWS_PER_PAGE
+    }
+}
+
 fn field_row(
     label: &'static str,
     control: impl IntoElement,
@@ -2970,9 +3187,8 @@ fn field_row(
     metrics: Metrics,
 ) -> gpui::Div {
     div()
-        .absolute()
-        .left(px(metrics.s(ADD_PAD_X)))
-        .right(px(metrics.s(ADD_PAD_X)))
+        .relative()
+        .w_full()
         .h(px(metrics.s(28.9)))
         // 控件相对整个窗口居中（窗口中心 = 行中心），不受左侧标签列影响。
         .child(
@@ -3037,7 +3253,7 @@ fn icon_grid(
                     cx.notify();
                 });
             })
-            .child(device_icon(name, metrics.s(18.7), color))
+            .child(device_icon(name, metrics.s(20.0), color))
             .press_feedback()
     });
     div()
@@ -3081,6 +3297,7 @@ mod tests {
             model: String::new(),
             model_label: String::new(),
             model_candidates: Vec::new(),
+            shared_conflict: false,
             instance: String::new(),
             hit: true,
             level: None,
@@ -3117,6 +3334,20 @@ mod tests {
         approx(rows, ADD_LIST_HEIGHT);
         approx(ADD_LIST_TOP + ADD_LIST_HEIGHT, 290.7);
         const { assert!(ADD_FOOTER_TOP + ADD_FOOTER_HEIGHT + 15.0 <= ADD_HEIGHT) };
+    }
+
+    #[test]
+    fn device_list_rows_grow_with_taller_windows_and_never_shrink_below_design() {
+        // Default design height keeps four rows.
+        assert_eq!(add_rows_per_page(ADD_HEIGHT), ADD_ROWS_PER_PAGE);
+        // Shorter windows keep the four-row page; the form scrolls instead.
+        assert_eq!(add_rows_per_page(460.0), ADD_ROWS_PER_PAGE);
+        assert_eq!(add_rows_per_page(300.0), ADD_ROWS_PER_PAGE);
+        // ~100 extra px fits one more row (5 rows = 5×45.9 + 4×5.1 = 249.9).
+        assert_eq!(add_rows_per_page(ADD_HEIGHT + 60.0), 5);
+        assert_eq!(add_rows_per_page(ADD_HEIGHT + 120.0), 6);
+        // Very tall windows cap the page so pagination stays manageable.
+        assert_eq!(add_rows_per_page(4000.0), 12);
     }
 
     #[test]
@@ -3420,21 +3651,83 @@ mod tests {
         ];
         let scan2 = vec![ambiguous, device("plain", "5555", "0005")];
         let checked2 = vec!["amb".to_owned(), "plain".to_owned()];
+        let no_picks = HashMap::new();
         // Only the highlighted row can block; ambiguous non-selected rows fall
         // back to their remembered pick / first candidate at save time.
         assert_eq!(
-            unresolved_checked(&scan2, &checked2, &[], Some("amb"), true).len(),
+            unresolved_checked(
+                &scan2,
+                &checked2,
+                &[],
+                Some("amb"),
+                true,
+                &no_picks
+            )
+            .len(),
             1
         );
         assert_eq!(
-            unresolved_checked(&scan2, &checked2, &[], Some("plain"), true).len(),
+            unresolved_checked(
+                &scan2,
+                &checked2,
+                &[],
+                Some("plain"),
+                true,
+                &no_picks
+            )
+            .len(),
             1
         );
         // A selected row that already has a model no longer blocks.
         assert_eq!(
-            unresolved_checked(&scan2, &checked2, &[], Some("plain"), false).len(),
+            unresolved_checked(
+                &scan2,
+                &checked2,
+                &[],
+                Some("plain"),
+                false,
+                &no_picks
+            )
+            .len(),
             0
         );
+
+        // 候选协议不同（shared_conflict）：未高亮的勾选行也必须已有型号记录。
+        let mut conflict = device("conflict", "6666", "0006");
+        conflict.model_candidates = scan2[0].model_candidates.clone();
+        conflict.shared_conflict = true;
+        assert_eq!(auto_model_choice(&conflict), None);
+        let scan3 = vec![conflict, device("plain2", "7777", "0007")];
+        let checked3 = vec!["conflict".to_owned(), "plain2".to_owned()];
+        assert_eq!(
+            unresolved_checked(
+                &scan3,
+                &checked3,
+                &[],
+                Some("plain2"),
+                false,
+                &no_picks
+            )
+            .len(),
+            1
+        );
+        let picks = HashMap::from([("conflict".to_owned(), "y".to_owned())]);
+        assert_eq!(
+            unresolved_checked(
+                &scan3,
+                &checked3,
+                &[],
+                Some("plain2"),
+                false,
+                &picks
+            )
+            .len(),
+            0
+        );
+        // 协议等价的共用 ID 不设门槛，仍自动取第一个候选。
+        let mut equivalent = device("equiv", "8888", "0008");
+        equivalent.model_candidates = scan2[0].model_candidates.clone();
+        assert_eq!(auto_model_choice(&equivalent).map(|c| c.id.as_str()), Some("x"));
     }
 
     #[test]

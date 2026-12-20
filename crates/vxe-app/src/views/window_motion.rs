@@ -112,12 +112,27 @@ impl Frame {
     }
 }
 
+/// Whether a motion timeline still needs animation frames.
+///
+/// A `Leave` entry stays in the map until its finish task removes the window;
+/// once the timeline has elapsed no more frames may be requested, otherwise the
+/// request loop keeps the UI busy and starves the finish task itself.
+pub(crate) fn timeline_running(started: bool, elapsed_ms: u128, duration_ms: u64) -> bool {
+    started && elapsed_ms < u128::from(duration_ms)
+}
+
 pub fn panel_frame(app: &AppState, id: SurfaceId, window: &mut gpui::Window) -> Frame {
     let frame = frame(app, id);
-    if frame.transitioning()
-        && app.motion_freeze.is_none()
-        && app.window_motion[&id].started.is_some()
-    {
+    let running = app.window_motion.get(&id).is_some_and(|motion| {
+        timeline_running(
+            motion.started.is_some(),
+            motion
+                .started
+                .map_or(0, |start| start.elapsed().as_millis()),
+            motion.duration_ms(),
+        )
+    });
+    if frame.transitioning() && app.motion_freeze.is_none() && running {
         window.request_animation_frame();
     }
     frame
@@ -234,6 +249,15 @@ mod tests {
             spring: Default::default(),
             radius: 22.,
         }
+    }
+
+    #[test]
+    fn animation_frames_stop_once_the_timeline_has_elapsed() {
+        assert!(timeline_running(true, 0, 720));
+        assert!(timeline_running(true, 719, 720));
+        assert!(!timeline_running(true, 720, 720));
+        assert!(!timeline_running(true, 2000, 720));
+        assert!(!timeline_running(false, 0, 720));
     }
 
     #[test]

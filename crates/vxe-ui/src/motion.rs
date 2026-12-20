@@ -36,15 +36,22 @@
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cubic([f32; 4]);
 
+/// Minimal style disables button / control transition animations.
+static INSTANT_BUTTONS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_instant_buttons(on: bool) {
+    INSTANT_BUTTONS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn instant_buttons() -> bool {
+    INSTANT_BUTTONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Cubic {
     /// Build from the four CSS control-point coordinates.
     pub const fn new(x1: f32, y1: f32, x2: f32, y2: f32) -> Self {
         Self([x1, y1, x2, y2])
-    }
-
-    /// Build from a `[x1, y1, x2, y2]` array (the shape used by the token parser).
-    pub const fn from_array(points: [f32; 4]) -> Self {
-        Self(points)
     }
 
     /// The raw control points.
@@ -555,12 +562,28 @@ pub fn photo_card_rings(elapsed_ms: f32) -> [OrbRing; 3] {
 /// cubic-bezier(0.2, 0.6, 0.4, 1)); before a ring's positive delay it keeps the
 /// CSS base state (scale 1, opacity 1). Glow and blink repeat every 2400 ms with
 /// `--ease-in-out` (5→13 px, 1→.3).
-/// Process-wide clock for the looping orb ripples (ms since first use).
+///
+/// Process-wide clock for the looping orb ripples (ms since first use). Once
+/// the start-up ring delays are over, the value is wrapped onto the joint
+/// 24 s period so the f32 stays small (an unwrapped f32 loses ms precision
+/// after a few hours of tray uptime).
 pub fn orb_clock_ms() -> f32 {
     use std::sync::OnceLock;
     use std::time::Instant;
     static EPOCH: OnceLock<Instant> = OnceLock::new();
-    EPOCH.get_or_init(Instant::now).elapsed().as_secs_f32() * 1000.0
+    let elapsed = EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0;
+    wrap_orb_clock_ms(elapsed)
+}
+
+fn wrap_orb_clock_ms(elapsed_ms: f64) -> f32 {
+    const SETTLED_MS: f64 = 5200.0;
+    const JOINT_PERIOD_MS: f64 = 24_000.0; // lcm(4000 orb ring, 2400 glow, 8000 photo ring)
+    let wrapped = if elapsed_ms < SETTLED_MS {
+        elapsed_ms.max(0.0)
+    } else {
+        SETTLED_MS + (elapsed_ms - SETTLED_MS) % JOINT_PERIOD_MS
+    };
+    wrapped as f32
 }
 
 pub fn orb(elapsed_ms: f32) -> OrbFrame {
@@ -636,11 +659,6 @@ impl LottiePlay {
                 0.0
             },
         }
-    }
-
-    /// Whether the player is heading to (or resting at) `1.0`.
-    pub fn target_on(&self) -> bool {
-        self.target >= 0.5
     }
 
     /// Play forward (`on`) or reverse from the current progress at `now_ms`.
@@ -1353,5 +1371,23 @@ mod tests {
         play.set_target(true, 0.0);
         assert!(approx(play.sample(f64::NAN), 0.0));
         assert!(!play.sample(f64::INFINITY).is_nan());
+    }
+
+    #[test]
+    fn orb_clock_wraps_onto_the_joint_period_after_settling() {
+        assert_eq!(wrap_orb_clock_ms(3000.0), 3000.0);
+        let short = wrap_orb_clock_ms(5200.0 + 1234.5);
+        let long = wrap_orb_clock_ms(5200.0 + 24_000.0 * 5000.0 + 1234.5);
+        assert_eq!(short, long, "the wrapped phase repeats every 24 s");
+        assert!(wrap_orb_clock_ms(86_400_000.0) < 30_000.0, "9 days stay small");
+        // The wrapped sample gives the same frames as the unwrapped one.
+        let long_frames = orb(wrap_orb_clock_ms(100_000.0 + 777.25));
+        let short_frames = orb(wrap_orb_clock_ms(100_000.0 + 24_000.0 + 777.25));
+        assert_eq!(long_frames.glow_blur_px, short_frames.glow_blur_px);
+        assert_eq!(long_frames.blink_opacity, short_frames.blink_opacity);
+        for (left, right) in long_frames.rings.iter().zip(short_frames.rings.iter()) {
+            assert!(approx(left.scale, right.scale));
+            assert!(approx(left.opacity, right.opacity));
+        }
     }
 }

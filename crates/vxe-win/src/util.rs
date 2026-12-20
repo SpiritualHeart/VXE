@@ -1,0 +1,46 @@
+//! Shared low-level helpers: CRC-16 variants and HID interface path VID/PID parsing.
+
+/// CRC-16/XMODEM（多项式 `0x1021`，初值 `0x0000`，无反射）。
+///
+/// Galaxy Buds 的帧尾校验与部分 HID 厂商协议共用；初值与反射方式跟 DUML 的
+/// CRC-16/CCITT 反向（`0x8408` / 初值 `0x3692`）不同，别混用。
+pub(crate) fn crc16_xmodem(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0x0000;
+    for byte in data {
+        crc ^= u16::from(*byte) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// CRC-16/MODBUS：反射多项式 `0xA001`，初值 `0xFFFF`。
+pub(crate) fn crc16_modbus(data: &[u8]) -> u16 {
+    let mut crc = 0xFFFFu16;
+    for &byte in data {
+        crc ^= u16::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xA001
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc
+}
+
+/// 从设备接口路径里的 `vid_xxxx` / `pid_xxxx` 取大写 `(VID, PID)`。
+pub(crate) fn ids_of(path: &str) -> Option<(String, String)> {
+    let lower = path.to_ascii_lowercase();
+    let vid_at = lower.find("vid_")? + 4;
+    let vid = lower.get(vid_at..vid_at + 4)?.to_ascii_uppercase();
+    let pid_at = lower.find("pid_")? + 4;
+    let pid = lower.get(pid_at..pid_at + 4)?.to_ascii_uppercase();
+    Some((vid, pid))
+}

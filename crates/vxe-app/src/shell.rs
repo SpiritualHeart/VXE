@@ -28,11 +28,15 @@ use crate::state::{AppAction, AppState};
 use crate::views::MainView;
 use crate::views::surfaces::add::AddView;
 use crate::views::surfaces::bg::BgEditorView;
+use crate::views::surfaces::library::LibraryView;
 use crate::views::surfaces::inspector::InspectorView;
 use crate::views::surfaces::menu::MenuView;
 use crate::views::surfaces::notification::NotificationView;
 use crate::views::surfaces::panels::{PanelMode, PanelView};
 
+/// 闲置多久卸载 GPU：托盘常驻优先内存（工作集回落到 ~6 MB），5 s 已覆盖误关闭后的
+/// 快速重开；延长卸载等待只会抬高常驻内存，因此不做无条件延长。重开前的挂载由
+/// 托盘悬停预热（`prewarming`）提前完成，避免把成本压在弹窗首帧上。
 const GPU_IDLE: Duration = Duration::from_secs(5);
 
 /// 内置壁纸：编译期嵌入，单 exe 自包含。
@@ -78,6 +82,7 @@ pub enum ViewKind {
     Panel(PanelMode),
     Menu,
     Add,
+    Library,
     Inspector,
     Bg,
     Notification,
@@ -92,10 +97,96 @@ impl ViewKind {
             SurfaceId::Tooltip => ViewKind::Panel(PanelMode::Hover),
             SurfaceId::Menu => ViewKind::Menu,
             SurfaceId::Add => ViewKind::Add,
+            SurfaceId::Library => ViewKind::Library,
             SurfaceId::Inspector => ViewKind::Inspector,
             SurfaceId::Bg => ViewKind::Bg,
             SurfaceId::Alert => ViewKind::Notification,
         }
+    }
+}
+
+/// Physical client placement of a window plus the DPI scale of its monitor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Placement {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    dpi: f32,
+    display_id: Option<DisplayId>,
+}
+
+impl Placement {
+    /// Logical bounds handed to GPUI, derived from the physical placement so
+    /// cold creation and later Win32 relayouts land on the same rectangle.
+    fn logical_bounds(self) -> Bounds<Pixels> {
+        let dpi = if self.dpi > 0.0 { self.dpi } else { 1.0 };
+        let logical = |value: i32| px(value as f32 / dpi);
+        Bounds::new(
+            point(logical(self.x), logical(self.y)),
+            size(logical(self.width), logical(self.height)),
+        )
+    }
+
+    fn outer_rect(self, inset_w: i32, inset_h: i32) -> (i32, i32, i32, i32) {
+        (self.x, self.y, self.width + inset_w, self.height + inset_h)
+    }
+}
+
+fn centered_placement(width: f64, height: f64) -> Placement {
+    let (screen_w, screen_h) = winutil::primary_screen_size();
+    let work = winutil::monitor_and_work_area_for_point(screen_w / 2, screen_h / 2)
+        .map(|(_, work)| work)
+        .unwrap_or(winutil::Rect {
+            left: 0,
+            top: 0,
+            right: screen_w,
+            bottom: screen_h,
+        });
+    let (cx, cy) = (work.left + work.width() / 2, work.top + work.height() / 2);
+    let dpi = winutil::scale_for_point(cx, cy);
+    let factor = f64::from(dpi);
+    let width_px = (width * factor).round().max(1.0) as i32;
+    let height_px = (height * factor).round().max(1.0) as i32;
+    // A window larger than the work area keeps its top-left corner visible
+    // (matching `MainAnchor::placement`) instead of being centred off-screen.
+    Placement {
+        x: (work.left + (work.width() - width_px) / 2).max(work.left),
+        y: (work.top + (work.height() - height_px) / 2).max(work.top),
+        width: width_px,
+        height: height_px,
+        dpi,
+        display_id: winutil::monitor_id_for_point(cx, cy).map(DisplayId::new),
+    }
+}
+
+fn offset_placement(x: f32, y: f32, width: f64, height: f64) -> Placement {
+    let (screen_w, screen_h) = winutil::primary_screen_size();
+    let (work, dpi) =
+        match winutil::monitor_and_work_area_for_point(screen_w / 2, screen_h / 2) {
+            Some((_, work)) => {
+                let (cx, cy) = (work.left + work.width() / 2, work.top + work.height() / 2);
+                (work, winutil::scale_for_point(cx, cy))
+            }
+            None => (
+                winutil::Rect {
+                    left: 0,
+                    top: 0,
+                    right: screen_w,
+                    bottom: screen_h,
+                },
+                1.0,
+            ),
+        };
+    let factor = f64::from(dpi);
+    let (cx, cy) = (work.left + work.width() / 2, work.top + work.height() / 2);
+    Placement {
+        x: (f64::from(x) * factor).round() as i32,
+        y: (f64::from(y) * factor).round() as i32,
+        width: (width * factor).round().max(1.0) as i32,
+        height: (height * factor).round().max(1.0) as i32,
+        dpi,
+        display_id: winutil::monitor_id_for_point(cx, cy).map(DisplayId::new),
     }
 }
 
@@ -106,33 +197,91 @@ struct Entry {
     spec: WindowSpec,
     handle: AnyWindowHandle,
     hwnd: isize,
-    window_icons: Option<(ThemeId, u32, vxe_win::window_icon::WindowIcons)>,
+    window_icons: Vec<(ThemeId, u32, vxe_win::window_icon::WindowIcons)>,
+    /// Last `(theme, dpi)` actually sent to the taskbar icon; skips the 20 Hz
+    /// re-apply when nothing changed.
+    applied_icon: Option<(ThemeId, u32)>,
     hidden_at: Rc<Cell<Option<Instant>>>,
     first_frame_shown: Rc<Cell<bool>>,
     /// Row count used when the surface was sized (popup/tooltip preview).
     rows: usize,
+    /// Logical client size the shell last placed programmatically; a stable
+    /// different size in [`Shell::poll_resize`] means the user dragged the border.
+    applied_client: (f64, f64),
+    /// Logical client size last seen by [`Shell::poll_resize`].
+    observed_client: (f64, f64),
+    /// When `observed_client` last changed (resize save debounce).
+    client_changed: Option<Instant>,
 }
 
 impl Entry {
+    /// Record the client size a programmatic placement produced so the resize
+    /// poll never mistakes it for a user drag.
+    fn mark_placed(&mut self, surface: Surface) {
+        let placed = logical_client_size(surface);
+        self.applied_client = placed;
+        self.observed_client = placed;
+        self.client_changed = None;
+    }
+
     fn sync_taskbar_icon(&mut self, theme: ThemeId) {
         if !self.spec.taskbar {
             return;
         }
         let dpi = Surface::from_raw(self.hwnd).dpi();
-        if dpi == 0
-            || self
+        if dpi == 0 {
+            return;
+        }
+        if self.applied_icon == Some((theme, dpi))
+            && self
                 .window_icons
-                .as_ref()
-                .is_some_and(|(active_theme, active_dpi, _)| {
-                    (*active_theme, *active_dpi) == (theme, dpi)
-                })
+                .iter()
+                .any(|(cached_theme, cached_dpi, _)| (*cached_theme, *cached_dpi) == (theme, dpi))
         {
             return;
         }
-        match vxe_win::window_icon::set_window_icons(self.hwnd, dpi, |side| {
+        if let Some((_, _, icons)) = self
+            .window_icons
+            .iter()
+            .find(|(cached_theme, cached_dpi, _)| (*cached_theme, *cached_dpi) == (theme, dpi))
+        {
+            match vxe_win::window_icon::apply_window_icons(self.hwnd, icons) {
+                Ok(()) => self.applied_icon = Some((theme, dpi)),
+                Err(error) => eprintln!("[shell] cannot apply {:?} taskbar icon: {error}", self.id),
+            }
+            return;
+        }
+        match vxe_win::window_icon::load_window_icons(dpi, |side| {
             crate::views::assets::window_icon_rgba(theme, side)
         }) {
-            Ok(icons) => self.window_icons = Some((theme, dpi, icons)),
+            Ok(icons) => {
+                match vxe_win::window_icon::apply_window_icons(self.hwnd, &icons) {
+                    Ok(()) => self.applied_icon = Some((theme, dpi)),
+                    Err(error) => {
+                        eprintln!("[shell] cannot set {:?} taskbar icon: {error}", self.id);
+                    }
+                }
+                // Pre-create the opposite theme pair so toggling light/dark only
+                // swaps cached HICONs instead of re-decoding PNGs on the toggle beat.
+                let other = if theme.is_light() {
+                    ThemeId::Dark
+                } else {
+                    ThemeId::Light
+                };
+                if !self
+                    .window_icons
+                    .iter()
+                    .any(|(cached_theme, cached_dpi, _)| {
+                        (*cached_theme, *cached_dpi) == (other, dpi)
+                    })
+                    && let Ok(other_icons) = vxe_win::window_icon::load_window_icons(dpi, |side| {
+                        crate::views::assets::window_icon_rgba(other, side)
+                    })
+                {
+                    self.window_icons.push((other, dpi, other_icons));
+                }
+                self.window_icons.push((theme, dpi, icons));
+            }
             Err(error) => eprintln!("[shell] cannot set {:?} taskbar icon: {error}", self.id),
         }
     }
@@ -258,8 +407,13 @@ impl Shell {
             icon_ok,
             tooltip
         );
-        *self.tray_key.borrow_mut() = Some((key, tooltip));
-        icon_ok && tip_ok
+        let ok = icon_ok && tip_ok;
+        if ok {
+            // Only remember a successful apply; a failed NIM_MODIFY must be
+            // retried on the next refresh instead of being cached as done.
+            *self.tray_key.borrow_mut() = Some((key, tooltip));
+        }
+        ok
     }
 
     /// Show the low-battery capsule (Step 7C).
@@ -280,6 +434,17 @@ impl Shell {
                 .update(cx, |_, window, _| window.remove_window());
         }
         self.open(cx, SurfaceId::Alert, 1, None);
+    }
+
+    /// First-frame signal of the alert capsule: `Some(true)` = painted and
+    /// visible, `Some(false)` = window still opening, `None` = no alert window.
+    pub fn alert_first_frame(&self) -> Option<bool> {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == SurfaceId::Alert)
+            .map(|entry| {
+                entry.first_frame_shown.get() && Surface::from_raw(entry.hwnd).is_visible()
+            })
     }
 
     /// Hide the capsule once its 5850 ms display window ends.
@@ -418,6 +583,7 @@ impl Shell {
 
     pub fn open_trigger(&mut self, cx: &mut App, key: String) {
         let id = match crate::fluid::Capsule::from_key(&key) {
+            crate::fluid::Capsule::Library => SurfaceId::Library,
             crate::fluid::Capsule::Background => SurfaceId::Bg,
             crate::fluid::Capsule::Inspector => {
                 let Some(device) = key.strip_prefix("cfg-") else {
@@ -520,28 +686,44 @@ impl Shell {
             || (spec.focus == FocusPolicy::UnlessHold && app.scale_preview != Some(id));
         let scale = scale_for_surface(
             id,
-            store.ui_scale(),
+            app.ui_scale() as f64,
             store.popup_scale(),
             store.tip_scale(),
             store.alert_scale(),
         )
         .unwrap_or(1.0);
-        let (width, height) = spec.resolve_size(SizeInputs::new(rows, scale));
+        let minimal = crate::views::minimal_style::is_minimal(store);
+        let saved = if spec.is_normal() {
+            store.window_size(id.api_label())
+        } else {
+            None
+        };
+        let ui_scale = f64::from(app.ui_scale());
+        let (width, height) = self.resolved_surface_size(
+            spec,
+            SizeInputs::new(rows, scale).with_minimal(minimal),
+            ui_scale,
+            saved,
+        );
         let held = app.scale_preview == Some(id);
-        let tray_bounds = matches!(spec.anchor, AnchorRule::Tray { .. })
-            .then(|| self.tray_bounds(spec, width, height, held))
-            .flatten();
-        let bounds = self.initial_bounds(cx, spec, width as f32, height as f32, position);
-        let target_x = f32::from(bounds.origin.x);
-        let target_y = f32::from(bounds.origin.y);
-        let target_w = f32::from(bounds.size.width);
-        let target_h = f32::from(bounds.size.height);
 
         let main_anchor = match (position, spec.anchor) {
             (None, AnchorRule::BesideMain { gap }) => self.beside_main_anchor(gap.round() as i32),
-            (None, AnchorRule::Center) if id == SurfaceId::Add => self.beside_main_anchor(0),
+            (None, AnchorRule::Center) if matches!(id, SurfaceId::Add | SurfaceId::Library) => {
+                self.beside_main_anchor(0)
+            }
             _ => None,
         };
+        let placement =
+            self.initial_placement(cx, spec, width, height, position, held);
+        let bounds = main_anchor.map_or_else(
+            || placement.logical_bounds(),
+            |anchor| {
+                let (x, y, w, h) = anchor.placement(width, height, (0, 0));
+                let logical = |value: i32| px(value as f32 / anchor.dpi);
+                Bounds::new(point(logical(x), logical(y)), size(logical(w), logical(h)))
+            },
+        );
         if crate::fluid::panel(id) {
             let triggers = cx.default_global::<crate::fluid::Triggers>();
             let key = triggers.pending.take();
@@ -580,13 +762,8 @@ impl Shell {
 
                     if matches!(spec.anchor, AnchorRule::Tray { .. }) {
                         let (inset_w, inset_h) = surface.frame_inset().unwrap_or((0, 0));
-                        let (x, y, w, h) = tray_bounds.unwrap_or((
-                            target_x as i32,
-                            target_y as i32,
-                            target_w as i32,
-                            target_h as i32,
-                        ));
-                        surface.move_resize(x, y, w + inset_w, h + inset_h);
+                        let (x, y, w, h) = placement.outer_rect(inset_w, inset_h);
+                        surface.move_resize(x, y, w, h);
                         let _ = entry
                             .handle
                             .update(cx, |_, window, cx| window.bounds_changed(cx));
@@ -637,11 +814,6 @@ impl Shell {
         }
 
         let create_start = Instant::now();
-        let bounds = main_anchor.map_or(bounds, |anchor| {
-            let (x, y, w, h) = anchor.placement(width, height, (0, 0));
-            let logical = |value: i32| px(value as f32 / anchor.dpi);
-            Bounds::new(point(logical(x), logical(y)), size(logical(w), logical(h)))
-        });
         let animate = should_enter(spec, cx.reduce_motion());
         let enter_gate = state.update(cx, |app, _| {
             if matches!(id, SurfaceId::Tooltip | SurfaceId::Popup) {
@@ -658,16 +830,24 @@ impl Shell {
         // Keep the native window hidden while GPUI builds its root view.
         let hwnd_cell = Rc::new(Cell::new(0isize));
         let ready = Rc::new(Cell::new(false));
+        let display_id = main_anchor
+            .map(|anchor| anchor.display_id)
+            .or(placement.display_id);
+        let expected_viewport = Rc::new(Cell::new((
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        )));
         let handle = open_root(
             cx,
             spec,
             kind,
             creation_bounds(bounds),
-            main_anchor.map(|anchor| anchor.display_id),
+            display_id,
             hwnd_cell.clone(),
             ready.clone(),
             state.clone(),
             rows,
+            expected_viewport.clone(),
         );
         if id == SurfaceId::Main || id == SurfaceId::Alert || crate::fluid::panel(id) {
             // Let GPUI release native resources before the HWND is destroyed.
@@ -690,8 +870,16 @@ impl Shell {
         let surface = Surface::from_raw(hwnd);
         surface.hide_shape();
         // Strip any native edge styles before measuring the inset. GPUI owns
-        // the visible outline, including the Tooltip's separate arrow.
-        surface.remove_standard_frame();
+        // the visible outline, including the Tooltip's separate arrow; the four
+        // Normal windows keep WS_THICKFRAME for native resize borders.
+        if spec.is_normal() {
+            surface.remove_standard_frame_resizable();
+            if let Some((min_w, min_h)) = min_surface_size(id, ui_scale) {
+                surface.install_resize_frame((min_w as f32, min_h as f32), RESIZE_HIT_INSET);
+            }
+        } else {
+            surface.remove_standard_frame();
+        }
         surface.set_no_activate(spec.no_activate);
         surface.set_click_through(spec.click_through);
         surface.set_topmost(spec.topmost());
@@ -714,24 +902,29 @@ impl Shell {
             spec,
             handle,
             hwnd,
-            window_icons: None,
+            window_icons: Vec::new(),
+            applied_icon: None,
             hidden_at: hidden_at.clone(),
             first_frame_shown: first_frame_shown.clone(),
             rows,
+            applied_client: (0.0, 0.0),
+            observed_client: (0.0, 0.0),
+            client_changed: None,
         };
         let (x, y, w, h) = if let Some(anchor) = main_anchor {
-            anchor.placement(width, height, (inset_w, inset_h))
+            let (x, y, w, h) = anchor.placement(width, height, (inset_w, inset_h));
+            (x, y, w + inset_w, h + inset_h)
         } else {
-            tray_bounds.unwrap_or((
-                target_x as i32,
-                target_y as i32,
-                target_w as i32,
-                target_h as i32,
-            ))
+            placement.outer_rect(inset_w, inset_h)
         };
-        surface.sync_resize(x, y, w + inset_w, h + inset_h);
+        surface.sync_resize(x, y, w, h);
+        // The OS may clamp to the minimum track size by a couple of pixels;
+        // record the actual logical client size for the main-view render gate.
+        let placed_client = logical_client_size(surface);
+        expected_viewport.set((placed_client.0 as f32, placed_client.1 as f32));
         // WM_SIZE may run while GPUI's App is already borrowed.
         let _ = handle.update(cx, |_, window, cx| window.bounds_changed(cx));
+        entry.mark_placed(surface);
         // The final placement determines DPI. Set icons before the taskbar sees the window.
         entry.sync_taskbar_icon(state.read(cx).theme);
         self.entries.push(entry);
@@ -904,21 +1097,44 @@ impl Shell {
         let app = self.state.read(cx);
         let store = &app.store;
         let entry = &self.entries[index];
-        let Some(scale) = scale_for_surface(
+        let ui_scale = f64::from(app.ui_scale());
+        let scale = match scale_for_surface(
             id,
-            store.ui_scale(),
+            ui_scale,
             store.popup_scale(),
             store.tip_scale(),
             store.alert_scale(),
-        ) else {
-            return;
+        ) {
+            Some(scale) => scale,
+            // Editor windows have fixed logical sizes; they still relayout so
+            // saved-size resets and DPI changes land on the default geometry.
+            None if entry.spec.is_normal() => 1.0,
+            None => return,
         };
         let row_count = rows.unwrap_or(entry.rows);
-        let (width, height) = entry.spec.resolve_size(SizeInputs::new(row_count, scale));
-        let tray = self.tray_bounds(entry.spec, width, height, app.scale_preview == Some(id));
+        let minimal = crate::views::minimal_style::is_minimal(store);
+        let saved = if entry.spec.is_normal() {
+            store.window_size(id.api_label())
+        } else {
+            None
+        };
+        let (width, height) = self.resolved_surface_size(
+            entry.spec,
+            SizeInputs::new(row_count, scale).with_minimal(minimal),
+            ui_scale,
+            saved,
+        );
+        let tray = self
+            .tray_placement(entry.spec, width, height, app.scale_preview == Some(id))
+            .map(|placement| (placement.x, placement.y, placement.width, placement.height));
         let entry = &mut self.entries[index];
         entry.rows = row_count;
         let surface = Surface::from_raw(entry.hwnd);
+        if entry.spec.is_normal()
+            && let Some((min_w, min_h)) = min_surface_size(id, ui_scale)
+        {
+            surface.set_min_logical_size((min_w as f32, min_h as f32));
+        }
         if let Some(rect) = surface.outer_rect() {
             let (inset_w, inset_h) = surface.frame_inset().unwrap_or((0, 0));
             let dpi = f64::from(surface.scale_factor());
@@ -931,20 +1147,117 @@ impl Shell {
                         .handle
                         .update(cx, |_, window, cx| window.bounds_changed(cx));
                 }
+                entry.mark_placed(surface);
                 return;
             }
             let w = (width * dpi).round() as i32 + inset_w;
             let h = (height * dpi).round() as i32 + inset_h;
             if (w, h) == (rect.width(), rect.height()) {
+                entry.mark_placed(surface);
                 return;
             }
             let (x, y, _, _) =
                 centered_resize((rect.left, rect.top, rect.right, rect.bottom), w, h);
+            let (center_x, center_y) =
+                ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+            let (x, y) = winutil::monitor_and_work_area_for_point(center_x, center_y).map_or(
+                (x, y),
+                |(_, work)| {
+                    (
+                        x.clamp(work.left, (work.right - w).max(work.left)),
+                        y.clamp(work.top, (work.bottom - h).max(work.top)),
+                    )
+                },
+            );
             surface.move_resize(x, y, w, h);
             let _ = entry
                 .handle
                 .update(cx, |_, window, cx| window.bounds_changed(cx));
+            entry.mark_placed(surface);
         }
+    }
+
+    /// Save user-dragged window sizes once they settle.
+    ///
+    /// Called from the 50 ms UI loop. Programmatic placements update each
+    /// entry's `applied_client`, so only a stable size that differs from it
+    /// (a native border drag) is written to `window_sizes`.
+    pub fn poll_resize(&mut self, cx: &mut App) {
+        let now = Instant::now();
+        let mut settled: Vec<(SurfaceId, (f64, f64))> = Vec::new();
+        for entry in &mut self.entries {
+            if !entry.spec.is_normal() || entry.hidden_at.get().is_some() {
+                continue;
+            }
+            let surface = Surface::from_raw(entry.hwnd);
+            let current = logical_client_size(surface);
+            if current.0 < 1.0 || current.1 < 1.0 {
+                continue;
+            }
+            let flight = self
+                .state
+                .read(cx)
+                .window_motion
+                .get(&entry.id)
+                .and_then(|motion| motion.flight);
+            if let Some(size) = poll_resize_state(
+                &mut entry.applied_client,
+                &mut entry.observed_client,
+                &mut entry.client_changed,
+                flight,
+                current,
+                surface.scale_factor(),
+                now,
+            ) {
+                let round = |value: f64| (value * 100.0).round() / 100.0;
+                settled.push((entry.id, (round(size.0), round(size.1))));
+            }
+        }
+        if settled.is_empty() {
+            return;
+        }
+        self.state.update(cx, |app, cx| {
+            let mut changed = false;
+            for (id, size) in &settled {
+                changed |= app.set_window_size(id.api_label(), Some(*size));
+                println!(
+                    "[shell] saved {:?} window size {}x{}",
+                    id, size.0, size.1
+                );
+            }
+            if changed {
+                cx.notify();
+            }
+        });
+    }
+
+    /// Logical work-area size used to clamp a saved size for `id`; the two
+    /// editor windows beside the main window follow the main window's monitor.
+    fn available_logical_size(&self, id: SurfaceId) -> (f64, f64) {
+        if matches!(id, SurfaceId::Inspector | SurfaceId::Bg)
+            && let Some(anchor) = self.beside_main_anchor(0)
+        {
+            return work_area_logical(anchor.work, anchor.dpi);
+        }
+        primary_work_area_logical().unwrap_or((f64::INFINITY, f64::INFINITY))
+    }
+
+    /// Logical client size for a surface: its saved `window_sizes` entry clamped
+    /// between the minimum and the work area, or the default `window_spec` rule.
+    fn resolved_surface_size(
+        &self,
+        spec: WindowSpec,
+        inputs: SizeInputs,
+        ui_scale: f64,
+        saved: Option<(f64, f64)>,
+    ) -> (f64, f64) {
+        resolve_surface_size(
+            spec,
+            spec.resolve_size(inputs),
+            ui_scale,
+            saved,
+            self.available_logical_size(spec.id),
+        )
     }
 
     /// Tray icon rect (physical pixels), used by the hover service.
@@ -1097,103 +1410,35 @@ impl Shell {
         })
     }
 
-    fn initial_bounds(
+    fn initial_placement(
         &self,
         cx: &mut App,
         spec: WindowSpec,
-        width: f32,
-        height: f32,
+        width: f64,
+        height: f64,
         override_position: Option<(f32, f32)>,
-    ) -> Bounds<gpui::Pixels> {
-        let size = size(px(width), px(height));
+        held: bool,
+    ) -> Placement {
         if let Some((x, y)) = override_position {
-            return Bounds::new(point(px(x), px(y)), size);
+            return offset_placement(x, y, width, height);
         }
         match spec.anchor {
-            AnchorRule::Tray { gap } => {
-                if let Some(rect) = self.tray_anchor_rect() {
-                    let (x, y) = winutil::anchor_for_rect(
-                        rect.0,
-                        width.round() as i32,
-                        height.round() as i32,
-                        gap.round() as i32,
-                        rect.1,
-                        rect.2,
-                    );
-                    return Bounds::new(point(px(x as f32), px(y as f32)), size);
-                }
-                // Overflow / chevron rect: anchor to the cursor inside the
-                // notification area instead of the window centre (plan R7).
-                let cursor = if std::env::var_os("VXE_QA_HOVER").is_some() {
-                    self.tray.as_ref().and_then(|tray| {
-                        tray.icon_rect()
-                            .map(|rect| ((rect.0 + rect.2) / 2, (rect.1 + rect.3) / 2))
-                    })
-                } else {
-                    winutil::cursor_pos()
-                };
-                if let Some((cursor_x, cursor_y)) = cursor
-                    && let Some((monitor, work)) =
-                        winutil::monitor_and_work_area_for_point(cursor_x, cursor_y)
-                {
-                    let (x, y) = winutil::anchor_for_cursor(
-                        (cursor_x, cursor_y),
-                        width.round() as i32,
-                        height.round() as i32,
-                        gap.round() as i32,
-                        monitor,
-                        work,
-                    );
-                    return Bounds::new(point(px(x as f32), px(y as f32)), size);
-                }
-            }
-            AnchorRule::Alert => {
-                let (sw, sh) = winutil::primary_screen_size();
-                let work = winutil::monitor_and_work_area_for_point(sw / 2, sh / 2)
-                    .map(|(_, work)| work)
-                    .unwrap_or(winutil::Rect {
-                        left: 0,
-                        top: 0,
-                        right: sw,
-                        bottom: sh,
-                    });
-                let factor = winutil::system_scale_factor();
-                let pw = (width * factor).round() as i32;
-                let ph = (height * factor).round() as i32;
-                let saved = self.state.read(cx).store.alert_pos();
-                let (px_x, px_y) = match saved {
-                    // `alert_pos` stores the physical window centre; clamp the
-                    // frame into the work area like `saved_alert_position`.
-                    Some((cx_, cy_)) => {
-                        let max_x = (work.right - pw).max(work.left);
-                        let max_y = (work.bottom - ph).max(work.top);
-                        (
-                            (cx_ - pw / 2).clamp(work.left, max_x),
-                            (cy_ - ph / 2).clamp(work.top, max_y),
-                        )
-                    }
-                    None => (
-                        work.left + (work.width() - pw) / 2,
-                        work.bottom - ph + (20.0 * factor).round() as i32,
-                    ),
-                };
-                return Bounds::new(
-                    point(px(px_x as f32 / factor), px(px_y as f32 / factor)),
-                    size,
-                );
-            }
-            _ => {}
+            AnchorRule::Tray { .. } => self
+                .tray_placement(spec, width, height, held)
+                .or_else(|| self.overflow_tray_placement(spec, width, height))
+                .unwrap_or_else(|| centered_placement(width, height)),
+            AnchorRule::Alert => self.alert_placement(cx, width, height),
+            _ => centered_placement(width, height),
         }
-        Bounds::centered(None, size, cx)
     }
 
-    fn tray_bounds(
+    fn tray_placement(
         &self,
         spec: WindowSpec,
         width: f64,
         height: f64,
         held: bool,
-    ) -> Option<(i32, i32, i32, i32)> {
+    ) -> Option<Placement> {
         let AnchorRule::Tray { gap } = spec.anchor else {
             return None;
         };
@@ -1206,11 +1451,12 @@ impl Shell {
         let (left, top, right, bottom) = anchor;
         let (cx, cy) = ((left + right) / 2, (top + bottom) / 2);
         let (monitor, work) = winutil::monitor_and_work_area_for_point(cx, cy)?;
-        let dpi = f64::from(winutil::scale_for_point(cx, cy));
+        let dpi = winutil::scale_for_point(cx, cy);
+        let factor = f64::from(dpi);
         let (w, h, gap) = (
-            (width * dpi).round() as i32,
-            (height * dpi).round() as i32,
-            (gap * dpi).round() as i32,
+            (width * factor).round().max(1.0) as i32,
+            (height * factor).round().max(1.0) as i32,
+            (gap * factor).round() as i32,
         );
         let (x, y) = winutil::anchor_for_rect(
             winutil::Rect {
@@ -1225,7 +1471,94 @@ impl Shell {
             monitor,
             work,
         );
-        Some((x, y, w, h))
+        Some(Placement {
+            x,
+            y,
+            width: w,
+            height: h,
+            dpi,
+            display_id: winutil::monitor_id_for_point(cx, cy).map(DisplayId::new),
+        })
+    }
+
+    /// Overflow / chevron tray rect: anchor to the cursor inside the
+    /// notification area instead of the tray button (plan R7).
+    fn overflow_tray_placement(
+        &self,
+        spec: WindowSpec,
+        width: f64,
+        height: f64,
+    ) -> Option<Placement> {
+        let AnchorRule::Tray { gap } = spec.anchor else {
+            return None;
+        };
+        let cursor = if std::env::var_os("VXE_QA_HOVER").is_some() {
+            self.tray_rect().map(|rect| ((rect.0 + rect.2) / 2, (rect.1 + rect.3) / 2))
+        } else {
+            winutil::cursor_pos()
+        }?;
+        let (monitor, work) = winutil::monitor_and_work_area_for_point(cursor.0, cursor.1)?;
+        let dpi = winutil::scale_for_point(cursor.0, cursor.1);
+        let factor = f64::from(dpi);
+        let (w, h, gap) = (
+            (width * factor).round().max(1.0) as i32,
+            (height * factor).round().max(1.0) as i32,
+            (gap * factor).round() as i32,
+        );
+        let (x, y) = winutil::anchor_for_cursor(cursor, w, h, gap, monitor, work);
+        Some(Placement {
+            x,
+            y,
+            width: w,
+            height: h,
+            dpi,
+            display_id: winutil::monitor_id_for_point(cursor.0, cursor.1).map(DisplayId::new),
+        })
+    }
+
+    fn alert_placement(&self, cx: &mut App, width: f64, height: f64) -> Placement {
+        let (screen_w, screen_h) = winutil::primary_screen_size();
+        let (monitor, work) = winutil::monitor_and_work_area_for_point(screen_w / 2, screen_h / 2)
+            .unwrap_or_else(|| {
+                let full = winutil::Rect {
+                    left: 0,
+                    top: 0,
+                    right: screen_w,
+                    bottom: screen_h,
+                };
+                (full, full)
+            });
+        let (cx_px, cy_px) = (work.left + work.width() / 2, work.top + work.height() / 2);
+        let dpi = winutil::scale_for_point(cx_px, cy_px);
+        let factor = f64::from(dpi);
+        let pw = (width * factor).round().max(1.0) as i32;
+        let ph = (height * factor).round().max(1.0) as i32;
+        let saved = self.state.read(cx).store.alert_pos();
+        let (x, y) = match saved {
+            // `alert_pos` stores the physical window centre; clamp the
+            // frame into the work area like `saved_alert_position`.
+            Some((cx, cy)) => {
+                let max_x = (work.right - pw).max(work.left);
+                let max_y = (work.bottom - ph).max(work.top);
+                (
+                    (cx - pw / 2).clamp(work.left, max_x),
+                    (cy - ph / 2).clamp(work.top, max_y),
+                )
+            }
+            None => (
+                work.left + (work.width() - pw) / 2,
+                work.bottom - ph + (20.0 * factor).round() as i32,
+            ),
+        };
+        Placement {
+            x,
+            y,
+            width: pw,
+            height: ph,
+            dpi,
+            display_id: winutil::monitor_id_for_point(monitor.left + monitor.width() / 2, monitor.top + monitor.height() / 2)
+                .map(DisplayId::new),
+        }
     }
 
     fn tray_anchor_rect(&self) -> Option<(winutil::Rect, winutil::Rect, winutil::Rect)> {
@@ -1296,17 +1629,25 @@ fn open_root(
     ready: Rc<Cell<bool>>,
     state: Entity<AppState>,
     rows: usize,
+    expected_viewport: Rc<Cell<(f32, f32)>>,
 ) -> AnyWindowHandle {
+    let ui_scale = state.read(cx).ui_scale() as f64;
+    let min_size = min_surface_size(spec.id, ui_scale).map(|(width, height)| {
+        size(px(width as f32), px(height as f32))
+    });
     let options = WindowOptions {
         display_id,
-        ..window_options(spec, bounds)
+        ..window_options(spec, bounds, min_size)
     };
     match kind {
         ViewKind::Main => {
             let state = state;
             cx.open_window(options, move |window, cx| {
                 hwnd_cell.set(raw_hwnd(window));
-                cx.new(|cx| MainView::new(state, window, cx, ready))
+                let expected_viewport = expected_viewport.clone();
+                cx.new(|cx| {
+                    MainView::new(state, window, cx, ready, expected_viewport)
+                })
             })
             .expect("open main surface")
             .into()
@@ -1332,6 +1673,13 @@ fn open_root(
             })
             .expect("open add surface")
             .into(),
+        ViewKind::Library => cx
+            .open_window(options, move |window, cx| {
+                hwnd_cell.set(raw_hwnd(window));
+                cx.new(|cx| LibraryView::new(state, window, cx))
+            })
+            .expect("open library surface")
+            .into(),
         ViewKind::Inspector => cx
             .open_window(options, move |window, cx| {
                 hwnd_cell.set(raw_hwnd(window));
@@ -1356,7 +1704,11 @@ fn open_root(
     }
 }
 
-fn window_options(spec: WindowSpec, bounds: Bounds<gpui::Pixels>) -> WindowOptions {
+fn window_options(
+    spec: WindowSpec,
+    bounds: Bounds<gpui::Pixels>,
+    min_size: Option<gpui::Size<Pixels>>,
+) -> WindowOptions {
     let kind = if spec.is_popup() {
         GpuiWindowKind::PopUp
     } else {
@@ -1373,12 +1725,136 @@ fn window_options(spec: WindowSpec, bounds: Bounds<gpui::Pixels>) -> WindowOptio
         show: false,
         kind,
         is_movable: false,
-        is_resizable: false,
+        // The four Normal surfaces (main + add/inspector/bg editors) can be
+        // resized freely; tool popups keep content-driven sizes.
+        is_resizable: spec.is_normal(),
+        window_min_size: min_size,
         is_minimizable: spec.id == SurfaceId::Main,
         window_background: WindowBackgroundAppearance::Transparent,
         window_decorations: Some(WindowDecorations::Client),
         ..Default::default()
     }
+}
+
+/// Debounce before a user-dragged size is written to `config.json`.
+const RESIZE_SAVE_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// How far inside the visible border the native resize hit band reaches
+/// (logical px). The outer native frame is covered as well.
+const RESIZE_HIT_INSET: f32 = 8.0;
+
+/// Minimum logical client size for the resizable surfaces.
+/// Editor windows use their fixed design logical px; the main window scales
+/// with the effective `ui_scale` like its default size (`832×576 × scale`).
+pub(crate) fn min_surface_size(id: SurfaceId, ui_scale: f64) -> Option<(f64, f64)> {
+    match id {
+        SurfaceId::Main => Some((520.0 * ui_scale, 380.0 * ui_scale)),
+        SurfaceId::Add => Some((320.0, 380.0)),
+        SurfaceId::Library => Some((620.0, 460.0)),
+        SurfaceId::Inspector | SurfaceId::Bg => Some((280.0, 380.0)),
+        _ => None,
+    }
+}
+
+/// Clamp a logical client size between the surface minimum and the work area.
+pub(crate) fn clamp_surface_size(
+    (width, height): (f64, f64),
+    min: (f64, f64),
+    avail: (f64, f64),
+) -> (f64, f64) {
+    let axis = |value: f64, min: f64, avail: f64| value.clamp(min, avail.max(min));
+    (axis(width, min.0, avail.0), axis(height, min.1, avail.1))
+}
+
+/// Saved `window_sizes` entry (clamped) or the default `window_spec` size.
+/// Only the Normal surfaces (main + add/inspector/bg) accept saved sizes.
+fn resolve_surface_size(
+    spec: WindowSpec,
+    default: (f64, f64),
+    ui_scale: f64,
+    saved: Option<(f64, f64)>,
+    avail: (f64, f64),
+) -> (f64, f64) {
+    if !spec.is_normal() {
+        return default;
+    }
+    let Some(saved) = saved else {
+        return default;
+    };
+    let Some(min) = min_surface_size(spec.id, ui_scale) else {
+        return default;
+    };
+    clamp_surface_size(saved, min, avail)
+}
+
+/// Logical work-area extent (2 physical px margin, like the main scale fit).
+fn work_area_logical(work: winutil::Rect, dpi: f32) -> (f64, f64) {
+    let dpi = f64::from(dpi).max(0.1);
+    (
+        (work.width().saturating_sub(2)).max(1) as f64 / dpi,
+        (work.height().saturating_sub(2)).max(1) as f64 / dpi,
+    )
+}
+
+fn primary_work_area_logical() -> Option<(f64, f64)> {
+    let (screen_w, screen_h) = winutil::primary_screen_size();
+    let (_, work) = winutil::monitor_and_work_area_for_point(screen_w / 2, screen_h / 2)?;
+    let dpi = winutil::scale_for_point(screen_w / 2, screen_h / 2);
+    Some(work_area_logical(work, dpi))
+}
+
+/// Client area size in logical px (physical client px ÷ monitor DPI).
+fn logical_client_size(surface: Surface) -> (f64, f64) {
+    let dpi = f64::from(surface.scale_factor()).max(0.1);
+    surface
+        .client_size()
+        .map(|(width, height)| (f64::from(width) / dpi, f64::from(height) / dpi))
+        .unwrap_or((0.0, 0.0))
+}
+
+/// One step of the resize-save state machine.
+///
+/// A fluid enter/leave transition parks the HWND on the union canvas (clipped
+/// to the panel), so the observed client rect is an animation canvas, not a
+/// drag: keep the baseline pinned to the final panel size and never save it.
+/// Without a flight (after the enter settle normalises the HWND onto the panel)
+/// only a stable client size that differs from the baseline is a user drag.
+fn poll_resize_state(
+    applied: &mut (f64, f64),
+    observed: &mut (f64, f64),
+    changed_at: &mut Option<Instant>,
+    flight: Option<crate::fluid::Flight>,
+    current: (f64, f64),
+    dpi: f32,
+    now: Instant,
+) -> Option<(f64, f64)> {
+    if let Some(flight) = flight {
+        let dpi = f64::from(dpi).max(0.1);
+        *applied = (
+            f64::from(flight.panel[2]) / dpi,
+            f64::from(flight.panel[3]) / dpi,
+        );
+        *observed = current;
+        *changed_at = None;
+        return None;
+    }
+    let moved = (current.0 - observed.0).abs() > 0.25 || (current.1 - observed.1).abs() > 0.25;
+    if moved {
+        *observed = current;
+        *changed_at = Some(now);
+        return None;
+    }
+    let since = now.saturating_duration_since((*changed_at)?);
+    if since < RESIZE_SAVE_DEBOUNCE {
+        return None;
+    }
+    *changed_at = None;
+    let differs = (current.0 - applied.0).abs() > 1.0 || (current.1 - applied.1).abs() > 1.0;
+    if !differs {
+        return None;
+    }
+    *applied = current;
+    Some(current)
 }
 
 struct CaptionDrag {
@@ -1698,10 +2174,14 @@ mod tests {
                 // Icon sync only uses the HWND, not the GPUI window handle.
                 handle: gpui::WindowHandle::<MainView>::new(gpui::WindowId::default()).into(),
                 hwnd,
-                window_icons: None,
+                window_icons: Vec::new(),
+                applied_icon: None,
                 hidden_at: Rc::new(Cell::new(None)),
                 first_frame_shown: Rc::new(Cell::new(false)),
                 rows: 1,
+                applied_client: (0.0, 0.0),
+                observed_client: (0.0, 0.0),
+                client_changed: None,
             }
         };
         // Drop the native windows before the entries that own the icons.
@@ -1710,6 +2190,7 @@ mod tests {
             (SurfaceId::Main, true),
             (SurfaceId::Menu, false),
             (SurfaceId::Add, true),
+            (SurfaceId::Library, true),
             (SurfaceId::Popup, false),
             (SurfaceId::Inspector, true),
             (SurfaceId::Tooltip, false),
@@ -1730,7 +2211,7 @@ mod tests {
             assert_eq!(icons.map(|icon| icon != 0), [taskbar; 2], "{id:?}");
         }
         assert!(
-            entries[0].window_icons.is_none(),
+            entries[0].window_icons.is_empty(),
             "zero-DPI entry must stay uncached"
         );
 
@@ -1739,7 +2220,9 @@ mod tests {
             .iter_mut()
             .find(|entry| entry.id == SurfaceId::Add)
             .unwrap();
-        add.window_icons.as_mut().unwrap().1 += 1;
+        for cached in &mut add.window_icons {
+            cached.1 += 1;
+        }
         sync_taskbar_icons(&mut entries, ThemeId::Light);
         let resized = windows.each_ref().map(HiddenWindow::icons);
         for (i, (id, _)) in cases.into_iter().enumerate() {
@@ -1761,8 +2244,134 @@ mod tests {
     fn native_window_starts_hidden_until_the_shell_can_clip_it() {
         let bounds = Bounds::new(point(px(544.), px(272.)), size(px(832.), px(576.)));
         for id in [SurfaceId::Main, SurfaceId::Popup, SurfaceId::Alert] {
-            assert!(!window_options(window_spec(id), bounds).show, "{id:?}");
+            assert!(!window_options(window_spec(id), bounds, None).show, "{id:?}");
         }
+    }
+
+    #[test]
+    fn normal_windows_resize_with_minimums_but_popups_stay_content_sized() {
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)));
+        for id in [
+            SurfaceId::Main,
+            SurfaceId::Add,
+            SurfaceId::Library,
+            SurfaceId::Inspector,
+            SurfaceId::Bg,
+        ] {
+            let options = window_options(window_spec(id), bounds, None);
+            assert!(options.is_resizable, "{id:?}");
+        }
+        for id in [
+            SurfaceId::Popup,
+            SurfaceId::Tooltip,
+            SurfaceId::Alert,
+            SurfaceId::Menu,
+        ] {
+            let options = window_options(window_spec(id), bounds, None);
+            assert!(!options.is_resizable, "{id:?}");
+            assert!(options.window_min_size.is_none(), "{id:?}");
+        }
+        assert_eq!(min_surface_size(SurfaceId::Main, 1.0), Some((520.0, 380.0)));
+        assert_eq!(min_surface_size(SurfaceId::Main, 1.25), Some((650.0, 475.0)));
+        let add_min = min_surface_size(SurfaceId::Add, 1.0).unwrap();
+        assert_eq!(add_min, (320.0, 380.0));
+        assert_eq!(
+            min_surface_size(SurfaceId::Library, 1.0),
+            Some((620.0, 460.0))
+        );
+        let inspector_min = min_surface_size(SurfaceId::Inspector, 2.0).unwrap();
+        assert_eq!(inspector_min, (280.0, 380.0));
+        assert_eq!(min_surface_size(SurfaceId::Bg, 1.0), Some((280.0, 380.0)));
+        for id in [SurfaceId::Popup, SurfaceId::Tooltip, SurfaceId::Alert, SurfaceId::Menu] {
+            assert_eq!(min_surface_size(id, 1.0), None, "{id:?}");
+        }
+        let min = min_surface_size(SurfaceId::Main, 1.0).map(|(w, h)| size(px(w as f32), px(h as f32)));
+        let options = window_options(window_spec(SurfaceId::Main), bounds, min);
+        assert_eq!(
+            options.window_min_size.map(|s| (f32::from(s.width), f32::from(s.height))),
+            Some((520.0, 380.0))
+        );
+    }
+
+    #[test]
+    fn saved_sizes_clamp_between_minimum_and_work_area() {
+        let min = (640.0, 480.0);
+        let avail = (959.0, 499.0);
+        assert_eq!(clamp_surface_size((900.0, 620.0), min, (1920.0, 1040.0)), (900.0, 620.0));
+        // Below the minimum is lifted.
+        assert_eq!(clamp_surface_size((300.0, 100.0), min, avail), min);
+        // Above the work area is capped (200% 1920×1080 work area).
+        assert_eq!(clamp_surface_size((2000.0, 900.0), min, avail), (959.0, 499.0));
+        // A work area smaller than the minimum keeps the minimum (window may overlay).
+        assert_eq!(clamp_surface_size((900.0, 620.0), min, (500.0, 300.0)), min);
+        assert_eq!(
+            clamp_surface_size((900.5, 620.5), min, (1920.0, 1040.0)),
+            (900.5, 620.5)
+        );
+        assert_eq!(clamp_surface_size((900.5, 620.5), min, avail), (900.5, 499.0));
+    }
+
+    #[test]
+    fn saved_window_sizes_override_defaults_only_for_normal_surfaces() {
+        let inputs = SizeInputs::new(0, 1.0);
+        let avail = (1920.0, 1040.0);
+        // No saved size: every surface keeps its existing default rule.
+        for id in SurfaceId::ALL {
+            let spec = window_spec(id);
+            let default = spec.resolve_size(inputs);
+            assert_eq!(
+                resolve_surface_size(spec, default, 1.0, None, avail),
+                default,
+                "{id:?}"
+            );
+        }
+        // Main keeps its saved logical size when it fits the work area.
+        let main = window_spec(SurfaceId::Main);
+        assert_eq!(
+            resolve_surface_size(main, main.resolve_size(inputs), 1.0, Some((900.0, 620.0)), avail),
+            (900.0, 620.0)
+        );
+        // The same saved size shrinks to the 200% work area instead of opening off-screen.
+        assert_eq!(
+            resolve_surface_size(main, main.resolve_size(inputs), 1.0, Some((1200.0, 700.0)), (959.0, 499.0)),
+            (959.0, 499.0)
+        );
+        // The main minimum scales with ui_scale.
+        assert_eq!(
+            resolve_surface_size(main, main.resolve_size(inputs), 1.5, Some((600.0, 400.0)), avail),
+            (780.0, 570.0)
+        );
+        // Editor windows keep their saved size; popups ignore saved values.
+        let add = window_spec(SurfaceId::Add);
+        assert_eq!(
+            resolve_surface_size(add, add.resolve_size(inputs), 1.0, Some((520.0, 700.0)), avail),
+            (520.0, 700.0)
+        );
+        let tooltip = window_spec(SurfaceId::Tooltip);
+        assert_eq!(
+            resolve_surface_size(tooltip, tooltip.resolve_size(inputs), 1.0, Some((520.0, 700.0)), avail),
+            tooltip.resolve_size(inputs)
+        );
+    }
+
+    #[test]
+    fn placement_round_trips_logical_bounds_at_200_percent() {
+        let placement = Placement {
+            x: 2,
+            y: -142,
+            width: 1914,
+            height: 1325,
+            dpi: 2.0,
+            display_id: None,
+        };
+        let bounds = placement.logical_bounds();
+        assert_eq!(f32::from(bounds.origin.x), 1.0);
+        assert_eq!(f32::from(bounds.origin.y), -71.0);
+        assert_eq!(f32::from(bounds.size.width), 957.0);
+        assert_eq!(f32::from(bounds.size.height), 662.5);
+        // Win32 `SetWindowPos` needs the physical client size plus the inset.
+        assert_eq!(placement.outer_rect(0, 0), (2, -142, 1914, 1325));
+        assert_eq!(placement.outer_rect(4, 8), (2, -142, 1918, 1333));
     }
 
     #[test]
@@ -1834,6 +2443,7 @@ mod tests {
         );
         assert_eq!(ViewKind::for_surface(SurfaceId::Menu), ViewKind::Menu);
         assert_eq!(ViewKind::for_surface(SurfaceId::Add), ViewKind::Add);
+        assert_eq!(ViewKind::for_surface(SurfaceId::Library), ViewKind::Library);
         assert_eq!(
             ViewKind::for_surface(SurfaceId::Inspector),
             ViewKind::Inspector
@@ -1850,6 +2460,7 @@ mod tests {
     fn new_views_keep_the_fixed_surface_specs() {
         let cases = [
             (SurfaceId::Add, (459.0, 586.5)),
+            (SurfaceId::Library, (860.0, 690.0)),
             (SurfaceId::Inspector, (400.0, 630.0)),
             (SurfaceId::Bg, (400.0, 630.0)),
         ];
@@ -1871,5 +2482,53 @@ mod tests {
             AnchorRule::BesideMain { gap: 12.0 }
         );
         assert_eq!(window_spec(SurfaceId::Add).anchor, AnchorRule::Center);
+        assert_eq!(window_spec(SurfaceId::Library).anchor, AnchorRule::Center);
+    }
+
+    #[test]
+    fn poll_resize_ignores_transition_canvas_and_saves_the_panel_drag() {
+        let t0 = Instant::now();
+        let mut applied = (400.0, 630.0);
+        let mut observed = applied;
+        let mut changed_at = None;
+        let flight = crate::fluid::Flight {
+            capsule: crate::fluid::Capsule::Background,
+            hwnd: 0,
+            retained_canvas: None,
+            source: [100.0, 100.0, 80.0, 30.0],
+            // Physical px at dpi 1.25 → 360×560 logical panel.
+            panel: [500.0, 200.0, 450.0, 700.0],
+            spring: crate::fluid::Spring::open(),
+            radius: 14.0,
+        };
+        macro_rules! step {
+            ($flight:expr, $current:expr, $at_ms:expr) => {
+                poll_resize_state(
+                    &mut applied,
+                    &mut observed,
+                    &mut changed_at,
+                    $flight,
+                    $current,
+                    1.25,
+                    t0 + Duration::from_millis($at_ms),
+                )
+            };
+        }
+        // Transition canvas client size never saves and pins the baseline to
+        // the final panel size.
+        assert_eq!(step!(Some(flight), (900.0, 700.0), 0), None);
+        assert_eq!(changed_at, None);
+        assert_eq!(applied, (360.0, 560.0));
+        assert_eq!(step!(Some(flight), (900.0, 700.0), 1000), None);
+        assert_eq!(changed_at, None);
+        // Settled window matches the panel: no save.
+        assert_eq!(step!(None, (360.0, 560.0), 2000), None);
+        assert_eq!(step!(None, (360.0, 560.0), 3000), None);
+        assert_eq!(observed, (360.0, 560.0));
+        // Real edge drag: stable for 200 ms then saved once.
+        assert_eq!(step!(None, (500.0, 620.0), 4000), None);
+        assert_eq!(step!(None, (500.0, 620.0), 4100), None, "debounce");
+        assert_eq!(step!(None, (500.0, 620.0), 4201), Some((500.0, 620.0)));
+        assert_eq!(step!(None, (500.0, 620.0), 5000), None, "saved once");
     }
 }

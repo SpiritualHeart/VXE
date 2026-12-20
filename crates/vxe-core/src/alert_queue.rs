@@ -2,8 +2,7 @@
 //!
 //! 队列语义：
 //! - 入队：同设备先移除再入队，超过 3 台丢最旧；
-//! - 展示：展示期间 `alert_showing` 保护，播完 5850 ms 再取下一台；
-//! - 等待首帧可见最长 15 s，否则直接收起。
+//! - 展示：展示期间 `alert_showing` 保护，播完 5850 ms 再取下一台。
 //!
 //! 载荷统一是 `serde_json::Value`（旧 `AlertPayload` 的序列化形状），
 //! 队列本身不知道窗口/线程，只维护顺序与展示标志。
@@ -18,8 +17,6 @@ pub use crate::surface::AlertPositionMode;
 pub const ALERT_QUEUE_CAP: usize = 3;
 /// 单条提醒的完整展示时长（播完提示音后等待 5850 ms）。
 pub const ALERT_DISPLAY_MS: u64 = 5850;
-/// 冷创建提醒窗后等待首帧可见的上限；超时直接收起。
-pub const ALERT_VISIBLE_WAIT_MS: u64 = 15_000;
 
 /// 队列项：载荷 + 用于同设备合并的设备 id。
 #[derive(Clone, Debug, PartialEq)]

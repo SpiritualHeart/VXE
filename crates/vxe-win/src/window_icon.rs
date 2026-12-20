@@ -40,12 +40,16 @@ impl WindowIcons {
     }
 }
 
-/// Apply the original icons; keep the returned pair alive until the window closes or receives replacements.
-pub fn set_window_icons(
-    hwnd: isize,
+/// Load one icon pair without applying it to a window.
+pub fn load_window_icons(
     dpi: u32,
     raster: impl Fn(u32) -> Option<Vec<u8>>,
 ) -> Result<WindowIcons> {
+    WindowIcons::load(dpi, raster)
+}
+
+/// Apply an already-created icon pair to `hwnd` (must run on its owning thread).
+pub fn apply_window_icons(hwnd: isize, icons: &WindowIcons) -> Result<()> {
     let hwnd = HWND(hwnd as _);
     // SAFETY: The thread query accepts an opaque handle and writes no out value.
     if unsafe { GetWindowThreadProcessId(hwnd, None) != GetCurrentThreadId() } {
@@ -53,8 +57,7 @@ pub fn set_window_icons(
             ERROR_INVALID_WINDOW_HANDLE.to_hresult(),
         ));
     }
-    let icons = WindowIcons::load(dpi, raster)?;
-    // SAFETY: The HWND belongs to this thread and the caller retains the returned handles.
+    // SAFETY: The HWND belongs to this thread and the caller retains the handles.
     unsafe {
         SendMessageW(
             hwnd,
@@ -69,7 +72,7 @@ pub fn set_window_icons(
             Some(LPARAM(icons.small.0.0 as isize)),
         );
     }
-    Ok(icons)
+    Ok(())
 }
 
 #[cfg(test)]

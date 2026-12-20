@@ -8,7 +8,7 @@
 //! # Sources
 //!
 //! - 24-unit line set (1.6 design px stroke);
-//! - 24-unit filled device set;
+//! - 16-unit stroke device set (IconMCP, MIT);
 //! - 64-unit tray previews;
 //! - refresh arc;
 //! - Icon animations: menu morph (32 units, frames 0–21) and trash lid
@@ -22,8 +22,9 @@
 //!
 //! The line set keeps the design stroke at 1.6 CSS px: the SVG stroke-width is
 //! `1.6 × 24 / size_px` in viewBox units. The refresh arc
-//! uses the same rule for its 2 px design stroke. Filled device and tray marks scale
-//! their geometry with the element, exactly like the components.
+//! uses the same rule for its 2 px design stroke; `refresh_svg_with_stroke`
+//! takes an explicit design-pixel stroke and a padded viewBox. Device and tray
+//! marks scale their geometry with the element, exactly like the components.
 
 use gpui::prelude::*;
 use gpui::{
@@ -81,11 +82,13 @@ pub enum LineIconName {
     Chevron,
     /// Four-way move handle around a dot.
     Move,
+    /// Rounded square with three dot-and-line rows (device library; IconMCP process-list, MIT).
+    ProcessList,
 }
 
 impl LineIconName {
     /// Every line icon, in design order.
-    pub const ALL: [LineIconName; 18] = [
+    pub const ALL: [LineIconName; 19] = [
         LineIconName::Gauge,
         LineIconName::Mouse,
         LineIconName::Sliders,
@@ -104,6 +107,7 @@ impl LineIconName {
         LineIconName::Moon,
         LineIconName::Chevron,
         LineIconName::Move,
+        LineIconName::ProcessList,
     ];
 
     /// Number of line icons.
@@ -132,6 +136,7 @@ impl LineIconName {
             LineIconName::Moon => "moon",
             LineIconName::Chevron => "chevron",
             LineIconName::Move => "move",
+            LineIconName::ProcessList => "process-list",
         }
     }
 }
@@ -218,6 +223,16 @@ const LINE_MOVE: &str = concat!(
     r#"<path d="M4.25 10 L2.25 8 L4.25 6"/>"#,
     r#"</g>"#,
 );
+/// IconMCP `process-list` (MIT) scaled from its 16-unit grid to the 24-unit set.
+const LINE_PROCESS_LIST: &str = concat!(
+    r#"<rect x="3.375" y="3.375" width="17.25" height="17.25" rx="3"/>"#,
+    r#"<circle cx="7.5" cy="7.875" r="0.93" fill="currentColor" stroke="none"/>"#,
+    r#"<circle cx="7.5" cy="12" r="0.93" fill="currentColor" stroke="none"/>"#,
+    r#"<circle cx="7.5" cy="16.125" r="0.93" fill="currentColor" stroke="none"/>"#,
+    r#"<line x1="11.25" y1="7.875" x2="16.5" y2="7.875"/>"#,
+    r#"<line x1="11.25" y1="12" x2="16.5" y2="12"/>"#,
+    r#"<line x1="11.25" y1="16.125" x2="16.5" y2="16.125"/>"#,
+);
 
 /// The static geometry for a line icon.
 pub const fn line_body(name: LineIconName) -> &'static str {
@@ -240,6 +255,7 @@ pub const fn line_body(name: LineIconName) -> &'static str {
         LineIconName::Moon => LINE_MOON,
         LineIconName::Chevron => LINE_CHEVRON,
         LineIconName::Move => LINE_MOVE,
+        LineIconName::ProcessList => LINE_PROCESS_LIST,
     }
 }
 
@@ -438,21 +454,21 @@ pub fn theme_toggle_icon(
 }
 
 // -------------------------------------------------------------------------
-// Device icons (6)
+// Device icons (5)
 // -------------------------------------------------------------------------
 
-/// The six filled device silhouettes.
+/// The five device icon glyphs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DeviceIconName {
-    /// Mouse with a slot mask.
+    /// Mouse outline.
     Mouse,
-    /// Keyboard with key cut-outs.
+    /// Keyboard outline with key dots.
     Keyboard,
     /// Headset (arc + ear cups).
     Headset,
     /// Earbuds (two buds + stems).
     Earbuds,
-    /// Gamepad with two button holes.
+    /// Gamepad outline with D-pad and buttons.
     Gamepad,
 }
 
@@ -483,41 +499,40 @@ impl DeviceIconName {
     }
 }
 
+// IconMCP (MIT) device icons, 16-unit stroke set. Geometry is embedded verbatim.
+// Stroke width is raised from the source 0.833 to 1.2: at the 20 px display
+// size this renders a ~1.5 px line, matching the line icon set and staying
+// legible after GPUI's 2x alpha-mask rasterization.
+const DEVICE_STROKE_WIDTH: &str = "1.2";
 const DEVICE_MOUSE: &str = concat!(
-    r#"<defs><mask id="vxe-device-mouse" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24">"#,
-    r#"<rect x="4.56" y="0" width="14.88" height="24" rx="7.44" fill="white"/>"#,
-    r#"<g stroke="black" stroke-width="2.6" stroke-linecap="round" fill="none">"#,
-    r#"<line x1="12" y1="0" x2="12" y2="9.6"/><line x1="4.56" y1="9.6" x2="19.44" y2="9.6"/>"#,
-    r#"</g></mask></defs>"#,
-    r#"<rect x="4.56" y="0" width="14.88" height="24" rx="7.44" fill="currentColor" mask="url(#vxe-device-mouse)"/>"#,
+    r#"<g><rect x="4" y="1.75" width="8" height="12.5" rx="4"/>"#,
+    r#"<line x1="8" y1="4.25" x2="8" y2="6.5"/></g>"#,
 );
 const DEVICE_KEYBOARD: &str = concat!(
-    r#"<defs><mask id="vxe-device-keyboard" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24">"#,
-    r#"<rect x="0" y="5.066" width="24" height="13.868" rx="2.496" fill="white"/>"#,
-    r#"<g fill="black">"#,
-    r#"<rect x="1.6" y="7.111" width="4.467" height="2.667" rx="0.622"/>"#,
-    r#"<rect x="7.045" y="7.111" width="4.467" height="2.667" rx="0.622"/>"#,
-    r#"<rect x="12.49" y="7.111" width="4.467" height="2.667" rx="0.622"/>"#,
-    r#"<rect x="17.935" y="7.111" width="4.467" height="2.667" rx="0.622"/>"#,
-    r#"<rect x="1.6" y="12.8" width="3.2" height="2.667" rx="0.622"/>"#,
-    r#"<rect x="5.778" y="12.8" width="16.622" height="2.667" rx="0.622"/>"#,
-    r#"</g></mask></defs>"#,
-    r#"<rect x="0" y="5.066" width="24" height="13.868" rx="2.496" fill="currentColor" mask="url(#vxe-device-keyboard)"/>"#,
+    r#"<g><rect x="1.75" y="3.5" width="12.5" height="9" rx="2"/>"#,
+    r#"<circle cx="4.5" cy="6.5" r="0.55" fill="currentColor" stroke="none"/>"#,
+    r#"<circle cx="6.85" cy="6.5" r="0.55" fill="currentColor" stroke="none"/>"#,
+    r#"<circle cx="9.15" cy="6.5" r="0.55" fill="currentColor" stroke="none"/>"#,
+    r#"<circle cx="11.5" cy="6.5" r="0.55" fill="currentColor" stroke="none"/>"#,
+    r#"<line x1="5.25" y1="9.5" x2="10.75" y2="9.5"/></g>"#,
 );
 const DEVICE_HEADSET: &str = concat!(
-    r#"<path d="M2.51 10.21 A10.1 12.63 0 0 1 21.49 10.21" fill="none" stroke="currentColor" stroke-width="3.79" stroke-linecap="butt"/>"#,
-    r#"<rect x="0.07" y="11.75" width="5.79" height="12.25" rx="2.53" fill="currentColor"/>"#,
-    r#"<rect x="18.14" y="11.75" width="5.79" height="12.25" rx="2.53" fill="currentColor"/>"#,
+    r#"<g><path d="M2.25 10 L2.25 8 A5.75 5.75 0 0 1 13.75 8 L13.75 10"/>"#,
+    r#"<rect x="2.25" y="9" width="3.25" height="4.75" rx="1"/>"#,
+    r#"<rect x="10.5" y="9" width="3.25" height="4.75" rx="1"/></g>"#,
 );
 const DEVICE_EARBUDS: &str = concat!(
-    r#"<circle cx="6.24" cy="7.2" r="3.84" fill="currentColor"/>"#,
-    r#"<circle cx="17.76" cy="7.2" r="3.84" fill="currentColor"/>"#,
-    r#"<rect x="4.8" y="7.2" width="2.88" height="12.96" rx="1.44" fill="currentColor"/>"#,
-    r#"<rect x="16.32" y="7.2" width="2.88" height="12.96" rx="1.44" fill="currentColor"/>"#,
+    r#"<g><circle cx="4.75" cy="5.25" r="2.5"/>"#,
+    r#"<line x1="6.25" y1="7.25" x2="6.25" y2="13"/>"#,
+    r#"<circle cx="11.25" cy="5.25" r="2.5"/>"#,
+    r#"<line x1="9.75" y1="7.25" x2="9.75" y2="13"/></g>"#,
 );
-// Smooth closed outline generated from the PAD_HALF table
-// (Catmull-Rom control points, scale 0.6, centred at 12,12).
-const DEVICE_GAMEPAD_PATH: &str = "M12 3.66 C13.1 3.66 14.37 3.56 15.3 3.66 C16.23 3.76 16.85 3.9 17.58 4.26 C18.31 4.62 19.09 5.32 19.68 5.82 C20.27 6.32 20.77 6.82 21.12 7.26 C21.47 7.7 21.49 7.7 21.78 8.46 C22.07 9.22 22.52 10.75 22.86 11.82 C23.2 12.89 23.63 14.09 23.82 14.88 C24.01 15.67 24.02 15.97 24 16.56 C23.98 17.15 23.91 17.9 23.7 18.42 C23.49 18.94 23.16 19.35 22.74 19.68 C22.32 20.01 21.52 20.32 21.18 20.4 C20.84 20.48 21.33 20.75 20.7 20.16 C20.07 19.57 18.25 17.54 17.4 16.86 C16.55 16.18 16.5 16.21 15.6 16.08 C14.7 15.95 13.2 16.08 12 16.08 C10.8 16.08 9.3 15.95 8.4 16.08 C7.5 16.21 7.45 16.18 6.6 16.86 C5.75 17.54 3.93 19.57 3.3 20.16 C2.67 20.75 3.16 20.48 2.82 20.4 C2.48 20.32 1.68 20.01 1.26 19.68 C0.84 19.35 0.51 18.94 0.3 18.42 C0.09 17.9 0.02 17.15 0 16.56 C-0.02 15.97 -0.01 15.67 0.18 14.88 C0.37 14.09 0.8 12.89 1.14 11.82 C1.48 10.75 1.93 9.22 2.22 8.46 C2.51 7.7 2.53 7.7 2.88 7.26 C3.23 6.82 3.73 6.32 4.32 5.82 C4.91 5.32 5.69 4.62 6.42 4.26 C7.15 3.9 7.77 3.76 8.7 3.66 C9.63 3.56 10.9 3.66 12 3.66 Z";
+const DEVICE_GAMEPAD: &str = concat!(
+    r#"<g><path d="M 5 4.25 H 11 C 12.6 4.25 13.5 5.3 13.8 6.75 L 14.35 10.4 C 14.55 11.85 13.75 12.75 12.6 12.75 C 11.8 12.75 11.25 12.3 10.9 11.6 L 10.25 10.25 H 5.75 L 5.1 11.6 C 4.75 12.3 4.2 12.75 3.4 12.75 C 2.25 12.75 1.45 11.85 1.65 10.4 L 2.2 6.75 C 2.5 5.3 3.4 4.25 5 4.25 Z"/>"#,
+    r#"<line x1="5.25" y1="6" x2="5.25" y2="8.5"/>"#,
+    r#"<line x1="4" y1="7.25" x2="6.5" y2="7.25"/>"#,
+    r#"<circle cx="10.75" cy="7.25" r="1.25"/></g>"#,
+);
 
 /// The static geometry for a device icon.
 pub const fn device_body(name: DeviceIconName) -> &'static str {
@@ -526,33 +541,20 @@ pub const fn device_body(name: DeviceIconName) -> &'static str {
         DeviceIconName::Keyboard => DEVICE_KEYBOARD,
         DeviceIconName::Headset => DEVICE_HEADSET,
         DeviceIconName::Earbuds => DEVICE_EARBUDS,
-        DeviceIconName::Gamepad => DEVICE_GAMEPAD_PATH,
+        DeviceIconName::Gamepad => DEVICE_GAMEPAD,
     }
 }
 
 /// Build the complete SVG document for a device icon.
 pub fn device_svg(name: DeviceIconName) -> String {
-    let body = match name {
-        // The gamepad outline needs a mask around its button holes.
-        DeviceIconName::Gamepad => format!(
-            concat!(
-                r#"<defs><mask id="vxe-device-gamepad" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24">"#,
-                r#"<path d="{path}" fill="white"/>"#,
-                r#"<circle cx="6.18" cy="8.34" r="1.56" fill="black"/>"#,
-                r#"<circle cx="15.12" cy="11.82" r="1.56" fill="black"/>"#,
-                r#"</mask></defs>"#,
-                r#"<path d="{path}" fill="currentColor" mask="url(#vxe-device-gamepad)"/>"#
-            ),
-            path = DEVICE_GAMEPAD_PATH,
-        ),
-        other => device_body(other).to_string(),
-    };
     format!(
         concat!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">"#,
-            r#"{body}</svg>"#
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" "#,
+            r#"stroke="currentColor" stroke-width="{stroke}" stroke-linecap="round" "#,
+            r#"stroke-linejoin="round">{body}</svg>"#
         ),
-        body = body,
+        stroke = DEVICE_STROKE_WIDTH,
+        body = device_body(name),
     )
 }
 
@@ -693,52 +695,60 @@ const REFRESH_PATHS: &str = concat!(
     r#"<path d="M1 14 L5.64 18.36 C7.825 20.546 10.978 21.458 13.992 20.776 C17.006 20.094 19.459 17.913 20.49 15"/>"#,
 );
 
-/// Build the static refresh arc SVG at `size_px`, rotated by `rotation_deg`.
+/// 可调描边的刷新圆弧（带留白 viewBox，旋转由元素变换完成）。
 ///
-/// The icon itself never animates: `busy` callers drive `rotation_deg` from
-/// [`crate::motion::refresh_spin_rotation`]. When `busy` is false the arc rests at
-/// 0°, the paused state.
-pub fn refresh_svg(size_px: f32, busy: bool, rotation_deg: f32) -> String {
-    let rotation = if busy && rotation_deg.is_finite() {
-        clean_zero(rotation_deg)
+/// `stroke_px` 是屏幕设计像素的描边宽度；`size_px` 是 SVG 元素边长，
+/// 留白 viewBox 为 `-3 -3 30 30`，图形本身约占元素的 80%。SVG 字节恒定，
+/// 旋转走 `Transformation::rotate`，避免每帧在 GPUI 图集里生成新贴图。
+pub fn refresh_icon_with_stroke(
+    size_px: f32,
+    stroke_px: f32,
+    color: impl Into<Hsla>,
+    rotation_deg: f32,
+) -> impl IntoElement {
+    let side = clamp_size(size_px).max(1.0);
+    let rotation = if rotation_deg.is_finite() {
+        rotation_deg
     } else {
         0.0
     };
-    refresh_svg_in_viewbox(size_px, REFRESH_STROKE_PX, rotation, "0 0 24 24")
+    // 刷新圆弧到中心最远约 14.2 单位，两侧各留 3 单位避免旋转时裁切。
+    let data = refresh_svg_in_viewbox_scaled(side, stroke_px, "-3 -3 30 30", 30.0);
+    svg()
+        .data(data.as_bytes())
+        .size(px(side))
+        .text_color(color)
+        .with_transformation(Transformation::rotate(radians(rotation.to_radians())))
 }
 
-fn refresh_svg_in_viewbox(size_px: f32, stroke_px: f32, rotation: f32, viewbox: &str) -> String {
-    let stroke = stroke_px * 24.0 / clamp_size(size_px).max(1.0);
+fn refresh_svg_in_viewbox_scaled(
+    size_px: f32,
+    stroke_px: f32,
+    viewbox: &str,
+    viewbox_units: f32,
+) -> String {
+    let side = clamp_size(size_px).max(1.0);
+    let stroke_px = if stroke_px.is_finite() {
+        stroke_px.max(0.0)
+    } else {
+        REFRESH_STROKE_PX
+    };
+    let stroke = stroke_px * viewbox_units / side;
     format!(
         concat!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{viewbox}" fill="none">"#,
-            r#"<g transform="rotate({rotation:.3} 12 12)" stroke="currentColor" "#,
+            r#"<g transform="rotate(0.000 12 12)" stroke="currentColor" "#,
             r#"stroke-width="{stroke:.4}" stroke-linecap="round" stroke-linejoin="round">"#,
             r#"{paths}</g></svg>"#
         ),
         viewbox = viewbox,
-        rotation = rotation,
         stroke = stroke,
         paths = REFRESH_PATHS,
     )
 }
 
-/// Render the static refresh arc as a GPUI element.
-pub fn refresh_icon(
-    size_px: f32,
-    color: impl Into<Hsla>,
-    busy: bool,
-    rotation_deg: f32,
-) -> impl IntoElement {
-    let data = refresh_svg(size_px, busy, rotation_deg);
-    svg()
-        .data(data.as_bytes())
-        .size(px(clamp_size(size_px)))
-        .text_color(color)
-}
-
 fn caption_refresh_svg(size_px: f32, stroke_px: f32) -> String {
-    refresh_svg_in_viewbox(size_px, stroke_px, 0.0, "-4 -4 32 32")
+    refresh_svg_in_viewbox_scaled(size_px, stroke_px, "-4 -4 32 32", 24.0)
 }
 
 /// The header refresh glyph; its 2 px design stroke scales with the header.
@@ -774,7 +784,7 @@ pub fn caption_refresh_icon(
 /// 3 units; the body drops 1 unit. Progress is eased with the original
 /// translate curve's ease-out.
 pub fn trash_svg(progress: f32) -> String {
-    let p = clamp01(progress);
+    let p = quantize_progress(progress);
     let eased = EASE_OUT.sample(p);
     let lid_dy = clean_zero(-3.0 * eased);
     let lid_rotation = clean_zero(20.0 * eased);
@@ -819,7 +829,7 @@ pub fn menu_svg(progress: f32) -> String {
 }
 
 pub(crate) fn menu_svg_in_viewbox(progress: f32, viewbox: &str) -> String {
-    let p = clamp01(progress);
+    let p = quantize_progress(progress);
 
     // Frames 0–10: horizontal position; frames 10–20: rotation.
     let move_p = EASE_OUT.sample(clamp01(p * 2.0));
@@ -893,6 +903,13 @@ fn clamp01(value: f32) -> f32 {
     }
 }
 
+/// Snap a morph progress to 24 fixed steps so GPUI's alpha atlas (keyed by SVG
+/// bytes + render size) holds at most 25 tiles per icon size.
+pub fn quantize_progress(progress: f32) -> f32 {
+    const MORPH_STEPS: f32 = 24.0;
+    (clamp01(progress) * MORPH_STEPS).round() / MORPH_STEPS
+}
+
 /// Fold `-0.0` into `0.0` so formatted SVG data is stable and readable.
 fn clean_zero(value: f32) -> f32 {
     if value == 0.0 { 0.0 } else { value }
@@ -911,15 +928,15 @@ mod tests {
 
     #[test]
     fn line_icon_count_and_order_match_the_baseline() {
-        assert_eq!(LineIconName::count(), 18);
-        assert_eq!(LineIconName::ALL.len(), 18);
+        assert_eq!(LineIconName::count(), 19);
+        assert_eq!(LineIconName::ALL.len(), 19);
         let names: Vec<&str> = LineIconName::ALL.iter().map(|n| n.as_str()).collect();
         assert_eq!(
             names,
             vec![
                 "gauge", "mouse", "sliders", "plus", "minus", "close", "refresh", "battery",
                 "bolt", "trash", "pencil", "check", "search", "power", "sun", "moon", "chevron",
-                "move",
+                "move", "process-list",
             ]
         );
         for name in LineIconName::ALL {
@@ -967,16 +984,17 @@ mod tests {
             assert!(!device_body(name).is_empty(), "{name:?}");
             let doc = device_svg(name);
             assert!(doc.contains("currentColor"), "{name:?}");
+            assert!(doc.contains("stroke=\"currentColor\""), "{name:?}");
+            assert!(doc.contains("stroke-width=\"1.2\""), "{name:?}");
+            assert!(doc.contains("stroke-linecap=\"round\""), "{name:?}");
+            assert!(doc.contains("stroke-linejoin=\"round\""), "{name:?}");
+            assert!(doc.contains("fill=\"none\""), "{name:?}");
             assert!(has_geometry(&doc), "{name:?}");
-            assert!(doc.contains("viewBox=\"0 0 24 24\""), "{name:?}");
-            // Masks must carry their own ids and a reference to them.
-            if doc.contains("<mask") {
-                assert!(doc.contains("url(#vxe-device-"), "{name:?}");
-            }
+            assert!(doc.contains("viewBox=\"0 0 16 16\""), "{name:?}");
+            assert!(!doc.contains("<mask"), "{name:?}");
+            assert!(!doc.contains("NaN"), "{name:?}");
+            assert!(!doc.contains("inf"), "{name:?}");
         }
-        // The gamepad outline is generated from its own path constant.
-        assert!(DEVICE_GAMEPAD_PATH.starts_with("M12 3.66 C"));
-        assert!(DEVICE_GAMEPAD_PATH.ends_with('Z'));
     }
 
     #[test]
@@ -1118,19 +1136,40 @@ mod tests {
 
     #[test]
     fn refresh_arc_is_static_and_reduced_motion_friendly() {
-        let resting = refresh_svg(18.0, false, 370.0);
-        assert!(resting.contains("rotate(0.000 12 12)"));
-        assert!(resting.contains("currentColor"));
-        assert!(resting.contains("M23 4 L23 10 L17 10"));
-        assert!(resting.contains("stroke-width=\"2.6667\""));
+        let doc = refresh_svg_in_viewbox_scaled(18.0, REFRESH_STROKE_PX, "0 0 24 24", 24.0);
+        assert!(doc.contains("rotate(0.000 12 12)"));
+        assert!(doc.contains("currentColor"));
+        assert!(doc.contains("M23 4 L23 10 L17 10"));
+        assert!(doc.contains("stroke-width=\"2.6667\""));
+        assert!(!doc.contains("NaN"));
+        // Rotation is a paint transform now: SVG bytes stay identical for any
+        // angle, so the alpha atlas never grows per animation frame.
+        let _ = refresh_icon_with_stroke(18.0, REFRESH_STROKE_PX, black(), 370.0);
+        let _ = refresh_icon_with_stroke(0.0, f32::NAN, black(), f32::NAN);
+    }
 
-        let busy = refresh_svg(18.0, true, 370.0);
-        assert!(busy.contains("rotate(370.000 12 12)"));
-        assert_ne!(resting, busy);
+    #[test]
+    fn refresh_with_stroke_uses_padded_viewbox_and_design_pixels() {
+        let doc = refresh_svg_in_viewbox_scaled(17.0, 1.3, "-3 -3 30 30", 30.0);
+        assert!(doc.contains("viewBox=\"-3 -3 30 30\""));
+        assert!(doc.contains("rotate(0.000 12 12)"));
+        assert!(doc.contains("currentColor"));
+        // 1.3 px × 30 / 17 = 2.2941 viewBox units.
+        assert!(doc.contains("stroke-width=\"2.2941\""));
+        assert!(!doc.contains("NaN"));
+        let nan = refresh_svg_in_viewbox_scaled(0.0, f32::NAN, "-3 -3 30 30", 30.0);
+        assert!(!nan.contains("NaN"));
+    }
 
-        // No NaN leaks into the document.
-        assert!(refresh_svg(0.0, true, f32::NAN).contains("rotate(0.000 12 12)"));
-        assert!(refresh_svg(0.0, true, f32::INFINITY).contains("rotate(0.000 12 12)"));
+    #[test]
+    fn animated_morph_icons_reuse_svg_bytes_for_nearby_progress() {
+        assert_eq!(trash_svg(0.5), trash_svg(0.501));
+        assert_eq!(menu_svg(0.5), menu_svg(0.501));
+        assert_ne!(trash_svg(0.4), trash_svg(0.6));
+        assert_ne!(menu_svg(0.4), menu_svg(0.6));
+        assert_eq!(quantize_progress(f32::NAN), 0.0);
+        assert_eq!(quantize_progress(2.0), 1.0);
+        assert_eq!(quantize_progress(-1.0), 0.0);
     }
 
     #[test]
@@ -1179,8 +1218,7 @@ mod tests {
         let _ = device_icon(DeviceIconName::Gamepad, 0.0, black());
         let _ = tray_style_svg(TrayStyleIcon::Ring, 0.0);
         let _ = tray_style_icon(TrayStyleIcon::Bolt, f32::NAN, 0.0, black());
-        let _ = refresh_svg(0.0, true, 0.0);
-        let _ = refresh_icon(0.0, black(), true, 0.0);
+        let _ = refresh_icon_with_stroke(0.0, REFRESH_STROKE_PX, black(), 0.0);
         let _ = trash_svg(0.0);
         let _ = trash_icon(0.0, black(), 0.5);
         let _ = menu_svg(0.0);

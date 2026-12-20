@@ -56,7 +56,7 @@ use crate::metrics::Metrics;
 use crate::motion::{MotionKind, MotionSpec};
 use crate::text::FONT_BODY;
 use crate::theme::Theme;
-use crate::tokens::Tokens;
+use crate::tokens::{Tokens, mix, parse_color as parse_css_color, split_top_level};
 
 use super::hover::{hover_fade, lerp_color};
 use super::press::PressParts;
@@ -399,7 +399,7 @@ pub fn pill_button(
     style: ControlStyle,
 ) -> impl IntoElement {
     pill_button_inner(
-        id, label, variant, size, icon, disabled, false, on_click, style,
+        id, label, variant, size, icon, disabled, false, false, on_click, style,
     )
 }
 
@@ -416,7 +416,25 @@ pub fn pill_button_fill(
     style: ControlStyle,
 ) -> impl IntoElement {
     pill_button_inner(
-        id, label, variant, size, icon, disabled, true, on_click, style,
+        id, label, variant, size, icon, disabled, true, false, on_click, style,
+    )
+}
+
+/// Full-width pill without the Sm 108 px minimum, for rows that must shrink
+/// with very narrow windows (the button still fills its flex cell).
+#[allow(clippy::too_many_arguments)]
+pub fn pill_button_fill_compact(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    variant: PillButtonVariant,
+    size: ButtonSize,
+    icon: Option<LineIconName>,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    style: ControlStyle,
+) -> impl IntoElement {
+    pill_button_inner(
+        id, label, variant, size, icon, disabled, true, true, on_click, style,
     )
 }
 
@@ -429,6 +447,7 @@ fn pill_button_inner(
     icon: Option<LineIconName>,
     disabled: bool,
     fill: bool,
+    compact: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     style: ControlStyle,
 ) -> gpui::AnyElement {
@@ -458,7 +477,7 @@ fn pill_button_inner(
         .font_weight(FontWeight::BOLD)
         .whitespace_nowrap();
     button = button
-        .when_some(metrics.min_width, |el, min_width| {
+        .when_some(metrics.min_width.filter(|_| !compact), |el, min_width| {
             el.min_w(style.px(min_width))
         })
         .when(fill, |el| el.w_full());
@@ -886,7 +905,7 @@ fn segmented_preview(
             gpui::rgb(0x3ce28a),
         ))),
         SegmentedPreview::Device(name) => {
-            cell.child(parts.part(icons::device_icon(name, style.metrics.s(18.7), color)))
+            cell.child(parts.part(icons::device_icon(name, style.metrics.s(20.0), color)))
         }
     }
 }
@@ -916,10 +935,10 @@ pub fn slider_value_at(position_px: f32, width_px: f32, min: f32, max: f32, step
     snapped.clamp(lo, hi)
 }
 
-/// CSS `left` of a slider thumb: the thumb is centred on the value's fraction
-/// of the track, i.e. `fraction * track_width - thumb_size / 2`. Reversed bounds
-/// are normalised like [`slider_value_at`]. The raw result is intentionally not
-/// clamped (at `min` it is `-thumb_size / 2`); callers clamp/centre it.
+/// CSS `left` of a slider thumb: the visible track spans `[thumb/2, W - thumb/2]`,
+/// so the thumb centre sits at `thumb/2 + fraction * (W - thumb)` and its left
+/// edge at `fraction * (W - thumb)`. Reversed bounds are normalised like
+/// [`slider_value_at`].
 pub fn slider_thumb_left(value: f32, min: f32, max: f32, track_width: f32, thumb_size: f32) -> f32 {
     let lo = min.min(max);
     let hi = max.max(min);
@@ -934,7 +953,7 @@ pub fn slider_thumb_left(value: f32, min: f32, max: f32, track_width: f32, thumb
     } else {
         0.0
     };
-    ((value - lo) / span) * width - thumb_size * 0.5
+    ((value - lo) / span) * (width - thumb_size).max(0.0)
 }
 
 /// Range slider (`input[type="range"]`): 4 px track and a
@@ -1288,17 +1307,18 @@ mod slider_tests {
 
     #[test]
     fn slider_thumb_left_maps_value_to_track_fraction() {
-        // 80 of 0..100 on a 300 px track with a 15 px thumb:
-        // 0.8 * 300 - 15/2 = 232.5, so the thumb centre lands at 240 px.
-        assert_eq!(slider_thumb_left(80.0, 0.0, 100.0, 300.0, 15.0), 232.5);
-        // Raw geometry before clamping: value 0 puts the thumb half outside.
-        assert_eq!(slider_thumb_left(0.0, 0.0, 100.0, 300.0, 15.0), -7.5);
-        // Half way: 0.5 * 300 - 7.5 = 142.5.
+        // 80 of 0..100 across a 300 px track (15 px thumb) spans 285 px:
+        // 0.8 * 285 = 228, so the thumb centre lands at 235.5 px.
+        assert_eq!(slider_thumb_left(80.0, 0.0, 100.0, 300.0, 15.0), 228.0);
+        // Value 0 keeps the thumb inside the track (left edge at 0).
+        assert_eq!(slider_thumb_left(0.0, 0.0, 100.0, 300.0, 15.0), 0.0);
+        // Half way: 0.5 * 285 = 142.5.
         assert_eq!(slider_thumb_left(50.0, 0.0, 100.0, 300.0, 15.0), 142.5);
         // Reversed bounds normalise like slider_value_at.
-        assert_eq!(slider_thumb_left(80.0, 100.0, 0.0, 300.0, 15.0), 232.5);
+        assert_eq!(slider_thumb_left(80.0, 100.0, 0.0, 300.0, 15.0), 228.0);
         // Degenerate width stays finite instead of producing NaN.
-        assert_eq!(slider_thumb_left(80.0, 0.0, 100.0, 0.0, 15.0), -7.5);
+        assert_eq!(slider_thumb_left(80.0, 0.0, 100.0, 0.0, 15.0), 0.0);
+        assert_eq!(slider_thumb_left(80.0, 0.0, 100.0, 300.0, 15.0).max(0.0), 228.0);
     }
 }
 
@@ -1436,6 +1456,29 @@ pub fn stepper_with_width(
             wheel_change(next, window, cx);
         }
     })
+}
+
+/// A disabled [`stepper`]: both buttons and the wheel are inert, the capsule
+/// dims to 0.45 opacity and the current value stays readable.
+pub fn stepper_disabled(
+    id: impl Into<SharedString>,
+    value: f32,
+    format: impl Fn(f32) -> String + 'static,
+    style: ControlStyle,
+) -> impl IntoElement {
+    stepper_capsule(
+        id.into(),
+        STEPPER_WIDTH,
+        stepper_value(style)
+            .truncate()
+            .whitespace_nowrap()
+            .child(format(value)),
+        [false, false],
+        |_, _, _| {},
+        style,
+    )
+    .opacity(0.45)
+    .cursor_default()
 }
 
 /// A stepper with a persistent editable value, created with [`TextField::for_stepper`].
@@ -2320,27 +2363,6 @@ fn with_alpha(color: Rgba, alpha: f32) -> Rgba {
     }
 }
 
-/// CSS `color-mix(in srgb, first first_weight, second second_weight)`.
-fn mix(first: Rgba, first_weight: f32, second: Rgba, second_weight: f32) -> Rgba {
-    let (mut first_weight, mut second_weight) = (first_weight.max(0.0), second_weight.max(0.0));
-    let total = first_weight + second_weight;
-    if total <= f32::EPSILON {
-        return Rgba::default();
-    }
-    first_weight /= total;
-    second_weight /= total;
-    let alpha = first.a * first_weight + second.a * second_weight;
-    if alpha <= f32::EPSILON {
-        return Rgba::default();
-    }
-    Rgba {
-        r: (first.r * first.a * first_weight + second.r * second.a * second_weight) / alpha,
-        g: (first.g * first.a * first_weight + second.g * second.a * second_weight) / alpha,
-        b: (first.b * first.a * first_weight + second.b * second.a * second_weight) / alpha,
-        a: alpha,
-    }
-}
-
 fn token_gradient(tokens: &Tokens, name: &str) -> Option<GradientSpec> {
     parse_linear_gradient(tokens.raw(name)?)
 }
@@ -2432,110 +2454,6 @@ fn parse_shadow(text: &str) -> Option<ShadowSpec> {
         spread: numbers.get(3).copied().unwrap_or(0.0),
         color,
     })
-}
-
-fn parse_css_color(text: &str) -> Option<Rgba> {
-    let text = text.trim();
-    if let Some(hex) = text.strip_prefix('#') {
-        return parse_hex(hex);
-    }
-    let lower = text.to_ascii_lowercase();
-    let inner = lower
-        .strip_prefix("rgba(")
-        .or_else(|| lower.strip_prefix("rgb("))?
-        .strip_suffix(')')?;
-    let (channels, alpha) = match inner.split_once('/') {
-        Some((channels, alpha)) => (channels, Some(alpha.trim())),
-        None => (inner, None),
-    };
-    let parts: Vec<&str> = if channels.contains(',') {
-        channels.split(',').map(str::trim).collect()
-    } else {
-        channels.split_whitespace().collect()
-    };
-    if parts.len() < 3 {
-        return None;
-    }
-    let channel = |text: &str| -> Option<f32> {
-        if let Some(percent) = text.strip_suffix('%') {
-            Some((percent.trim().parse::<f32>().ok()? / 100.0).clamp(0.0, 1.0))
-        } else {
-            Some((text.parse::<f32>().ok()? / 255.0).clamp(0.0, 1.0))
-        }
-    };
-    let alpha = match alpha.or_else(|| parts.get(3).copied()) {
-        Some(text) => {
-            if let Some(percent) = text.trim().strip_suffix('%') {
-                (percent.trim().parse::<f32>().ok()? / 100.0).clamp(0.0, 1.0)
-            } else {
-                text.trim().parse::<f32>().ok()?.clamp(0.0, 1.0)
-            }
-        }
-        None => 1.0,
-    };
-    Some(Rgba {
-        r: channel(parts[0])?,
-        g: channel(parts[1])?,
-        b: channel(parts[2])?,
-        a: alpha,
-    })
-}
-
-fn parse_hex(hex: &str) -> Option<Rgba> {
-    if !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
-        return None;
-    }
-    let digits: Vec<u8> = hex
-        .chars()
-        .map(|ch| ch.to_digit(16).unwrap_or(0) as u8)
-        .collect();
-    let (r, g, b, a) = match digits.len() {
-        3 => (digits[0] * 17, digits[1] * 17, digits[2] * 17, 0xff),
-        4 => (
-            digits[0] * 17,
-            digits[1] * 17,
-            digits[2] * 17,
-            digits[3] * 17,
-        ),
-        6 => (
-            digits[0] * 16 + digits[1],
-            digits[2] * 16 + digits[3],
-            digits[4] * 16 + digits[5],
-            0xff,
-        ),
-        8 => (
-            digits[0] * 16 + digits[1],
-            digits[2] * 16 + digits[3],
-            digits[4] * 16 + digits[5],
-            digits[6] * 16 + digits[7],
-        ),
-        _ => return None,
-    };
-    Some(Rgba {
-        r: f32::from(r) / 255.0,
-        g: f32::from(g) / 255.0,
-        b: f32::from(b) / 255.0,
-        a: f32::from(a) / 255.0,
-    })
-}
-
-fn split_top_level(text: &str, delimiter: char) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0usize;
-    for (index, ch) in text.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            _ if ch == delimiter && depth == 0 => {
-                parts.push(text[start..index].trim());
-                start = index + ch.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    parts.push(text[start..].trim());
-    parts
 }
 
 // -------------------------------------------------------------------------
@@ -2952,6 +2870,7 @@ mod tests {
                 None,
                 disabled,
                 true,
+                false,
                 |_, _, _| {},
                 dark(),
             );

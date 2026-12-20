@@ -67,6 +67,44 @@ pub fn read_level(index: u32) -> Option<u8> {
     }
 }
 
+/// 诊断用：只用 XInput API 查询目标槽位，记录返回码与档位。
+pub fn diagnose_target(index: u32) -> crate::diag::TargetProbe {
+    use crate::diag::TargetProbe;
+    if index > 3 {
+        return TargetProbe::offline(format!("XInput 槽位 {index} 超出 0..3（配置槽位无效/手柄已移除）"));
+    }
+    unsafe {
+        let mut state = XINPUT_STATE::default();
+        let code = XInputGetState(index, &mut state);
+        if code != 0 {
+            return TargetProbe::offline(format!(
+                "XInputGetState({index}) 返回错误码 {code}（槽位未连接/离线）"
+            ));
+        }
+        let mut info = XINPUT_BATTERY_INFORMATION::default();
+        let battery_code = XInputGetBatteryInformation(index, BATTERY_DEVTYPE(0), &mut info);
+        if battery_code != 0 {
+            return TargetProbe::present(
+                Err(format!(
+                    "XInputGetBatteryInformation({index}) 返回错误码 {battery_code}"
+                )),
+                "槽位在线，但 XInput 电池信息 API 失败",
+            );
+        }
+        let raw = info.BatteryLevel.0 as u32;
+        match level_of(raw) {
+            Some(level) => TargetProbe::present(
+                Ok(Some((level, false))),
+                format!("XInput API 返回档位原始值 {raw} → {level}%"),
+            ),
+            None => TargetProbe::present(
+                Ok(None),
+                format!("XInput 槽位在线，但电量档位为未知原始值 {raw}"),
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{PROFILE_ID, level_of};

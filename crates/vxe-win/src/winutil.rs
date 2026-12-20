@@ -10,6 +10,10 @@ impl Rect {
     pub fn width(self) -> i32 {
         self.right - self.left
     }
+
+    pub fn height(self) -> i32 {
+        self.bottom - self.top
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,11 +114,6 @@ pub fn monitor_and_work_area_for_point(x: i32, y: i32) -> Option<(Rect, Rect)> {
     ))
 }
 
-#[cfg(windows)]
-pub fn work_area_for_point(x: i32, y: i32) -> Option<Rect> {
-    monitor_and_work_area_for_point(x, y).map(|(_, work)| work)
-}
-
 /// Windows 应用主题（设置 → 个性化 → 颜色 → 应用模式）；读不到时 None。
 pub fn system_apps_light() -> Option<bool> {
     use winreg::RegKey;
@@ -128,6 +127,86 @@ pub fn system_apps_light() -> Option<bool> {
         .and_then(|key| key.get_value::<u32, _>("AppsUseLightTheme"))
         .ok()
         .map(|value| value != 0)
+}
+
+/// 用系统默认浏览器直接打开固定链接（只允许 http/https，不拼接任何参数）。
+///
+/// 不走 ShellExecuteW：在界面线程回调里它可能因 DDE / 关联对话框阻塞整个
+/// 消息循环导致 VXE 卡死；直接拉起独立进程交给系统协议处理器。
+#[cfg(windows)]
+pub fn open_url(url: &str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return false;
+    }
+    std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn()
+        .is_ok()
+        || std::process::Command::new("explorer.exe").arg(url).spawn().is_ok()
+}
+
+#[cfg(not(windows))]
+pub fn open_url(_url: &str) -> bool {
+    false
+}
+
+/// 在系统资源管理器中打开并选中指定文件。
+#[cfg(windows)]
+pub fn reveal_in_explorer(path: &std::path::Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    let mut command = std::process::Command::new("explorer.exe");
+    command.raw_arg(format!("/select,\"{}\"", path.display()));
+    command.spawn().is_ok()
+}
+
+#[cfg(not(windows))]
+pub fn reveal_in_explorer(_path: &std::path::Path) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod open_url_tests {
+    use super::open_url;
+
+    #[test]
+    fn open_url_only_accepts_http_links() {
+        assert!(!open_url(""));
+        assert!(!open_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!open_url("javascript:alert(1)"));
+        assert!(!open_url("cmd://calc"));
+    }
+}
+
+/// 日志头里的系统标识：注册表读 Windows 产品名/版本，读不到退回架构说明。
+pub fn os_version_string() -> String {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE};
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "x86" => "x86",
+        other => other,
+    };
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            KEY_QUERY_VALUE,
+        )
+        .ok()
+        .and_then(|key| {
+            let product = key.get_value::<String, _>("ProductName").ok()?;
+            let build = key.get_value::<String, _>("CurrentBuildNumber").unwrap_or_default();
+            let display = key
+                .get_value::<String, _>("DisplayVersion")
+                .ok()
+                .or_else(|| key.get_value::<String, _>("ReleaseId").ok())
+                .unwrap_or_default();
+            Some(if display.is_empty() {
+                format!("{product} (Build {build}) {arch}")
+            } else {
+                format!("{product} {display} (Build {build}) {arch}")
+            })
+        })
+        .unwrap_or_else(|| format!("Windows ({arch})"))
 }
 
 /// 当前光标屏幕坐标（物理像素）。
@@ -162,6 +241,17 @@ pub fn notification_area_rect() -> Option<(i32, i32, i32, i32)> {
         GetWindowRect(area, &mut rect).ok()?;
         Some((rect.left, rect.top, rect.right, rect.bottom))
     }
+}
+
+/// Native HMONITOR handle under a physical screen point (matches GPUI `DisplayId`).
+#[cfg(windows)]
+pub fn monitor_id_for_point(x: i32, y: i32) -> Option<u64> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+
+    // SAFETY: MonitorFromPoint is a pure query with plain values in/out.
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    (!monitor.is_invalid()).then_some(monitor.0 as u64)
 }
 
 pub fn scale_for_point(x: i32, y: i32) -> f32 {

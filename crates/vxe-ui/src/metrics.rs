@@ -54,8 +54,8 @@ impl Metrics {
             SurfaceId::Popup => SurfaceScaleKind::Popup,
             SurfaceId::Tooltip => SurfaceScaleKind::Tip,
             SurfaceId::Alert => SurfaceScaleKind::Alert,
-            // The tray menu is a fixed-size popup like the add window.
-            SurfaceId::Add | SurfaceId::Menu => SurfaceScaleKind::Add,
+            // The tray menu and device library are fixed-size popups like the add window.
+            SurfaceId::Add | SurfaceId::Library | SurfaceId::Menu => SurfaceScaleKind::Add,
             SurfaceId::Inspector => SurfaceScaleKind::Inspector,
             SurfaceId::Bg => SurfaceScaleKind::Bg,
             SurfaceId::Main => SurfaceScaleKind::Ui,
@@ -178,6 +178,7 @@ mod tests {
         // Fixed surfaces ignore the user scale.
         for id in [
             SurfaceId::Add,
+            SurfaceId::Library,
             SurfaceId::Inspector,
             SurfaceId::Menu,
             SurfaceId::Bg,
@@ -219,8 +220,9 @@ mod tests {
 
         let cases = [
             (SurfaceId::Add, 459.0f32, 586.5f32),
+            (SurfaceId::Library, 860.0, 690.0),
             (SurfaceId::Inspector, 400.0, 630.0),
-            (SurfaceId::Menu, 212.0, 170.0),
+            (SurfaceId::Menu, 100.0, 137.0),
             (SurfaceId::Bg, 400.0, 630.0),
         ];
         for (id, width, height) in cases {

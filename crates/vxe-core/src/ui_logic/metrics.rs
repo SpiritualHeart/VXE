@@ -31,6 +31,7 @@ pub fn popup_design_height(rows: usize, more: bool) -> f64 {
 }
 
 /// 预览小窗实际高（设计高 × 用户缩放）。
+#[cfg(test)]
 pub fn popup_height(rows: usize, more: bool, scale: f64) -> f64 {
     popup_design_height(rows, more) * scale
 }
@@ -41,6 +42,7 @@ pub fn popup_design_height_for_count(count: usize) -> f64 {
 }
 
 /// 按「设备总数」直接算实际高。
+#[cfg(test)]
 pub fn popup_height_for_count(count: usize, scale: f64) -> f64 {
     popup_design_height_for_count(count) * scale
 }
@@ -59,6 +61,17 @@ pub fn tooltip_design_height(rows: usize) -> f64 {
 /// 悬停卡实际高（设计高 × 用户缩放）。
 pub fn tooltip_height(rows: usize, scale: f64) -> f64 {
     tooltip_design_height(rows) * scale
+}
+
+/// 极简悬停卡设计高（不含外框）：上内边距 10 + 头部 18 + 每行 33 + 下内边距 14。
+pub fn minimal_tooltip_design_height(rows: usize) -> f64 {
+    let rows = rows.clamp(1, 6);
+    42.0 + rows as f64 * 33.0
+}
+
+/// 极简悬停卡实际高：设计高 × 用户缩放，另加上下各 1px 外框。
+pub fn minimal_tooltip_height(rows: usize, scale: f64) -> f64 {
+    minimal_tooltip_design_height(rows) * scale + 2.0
 }
 
 /// 尺寸对（宽高）。
@@ -173,6 +186,26 @@ mod tests {
         assert_eq!(tooltip_height(3, 1.5), 255.0);
         assert_eq!(tooltip_width(1.0), 243.1);
         assert!((tooltip_width(1.25) - 303.875).abs() < 1e-9);
+    }
+
+    #[test]
+    fn minimal_tooltip_height_table() {
+        // 极简卡：内容 42 + 33×行数，外加 1px 上下边框
+        let cases = [
+            (1usize, 75.0),
+            (2, 108.0),
+            (3, 141.0),
+            (4, 174.0),
+            (5, 207.0),
+            (6, 240.0),
+        ];
+        for (rows, want) in cases {
+            assert_eq!(minimal_tooltip_design_height(rows), want, "rows={rows}");
+            assert_eq!(minimal_tooltip_height(rows, 1.0), want + 2.0);
+        }
+        assert_eq!(minimal_tooltip_design_height(0), 75.0);
+        assert_eq!(minimal_tooltip_design_height(7), 240.0);
+        assert_eq!(minimal_tooltip_height(2, 1.5), 108.0 * 1.5 + 2.0);
     }
 
     #[test]

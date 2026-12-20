@@ -92,6 +92,13 @@ pub fn background_path() -> PathBuf {
     vxe_core::config::app_dir().join("background.dat")
 }
 
+/// Whether a stored custom background exists and is non-empty.
+pub fn background_exists() -> bool {
+    std::fs::metadata(background_path())
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false)
+}
+
 /// Whether a stored card picture exists and is non-empty.
 pub fn card_image_exists(id: &str) -> bool {
     std::fs::metadata(card_image_path(id))

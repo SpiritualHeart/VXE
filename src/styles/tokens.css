@@ -340,3 +340,186 @@
   /* 下拉/浮层实色底：与浅色玻璃卡面同族的柔白蓝 */
   --menu-solid: #f2f6fb;
 }
+
+/* ===== 极简模式（minimal）：纯色 + 细线，无渐变/发光 ===== */
+.theme-minimal {
+  --bg: #111214;
+  --desk-solid: #111214;
+  --wallpaper-fill: #111214;
+  --surface: #17191c;
+  --surface-2: #1e2024;
+  --surface-3: #282b31;
+
+  --ink: #f1f3f6;
+  --ink-2: #a4aab5;
+  --ink-3: #747b87;
+  --ink-4: #747b87;
+
+  --accent: #5b9df5;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(91, 157, 245, 13%);
+  --focus: #5b9df5;
+  --focus-shadow: none;
+
+  --good: #43c785;
+  --mid: #5b9df5;
+  --low: #ef6b6b;
+  --sleep: #d9a441;
+  --ink-good: #43c785;
+  --ink-low: #ef6b6b;
+  --ink-sleep: #d9a441;
+
+  --line: rgba(255, 255, 255, 7.5%);
+  --line-strong: rgba(255, 255, 255, 16%);
+
+  --card: #17191c;
+  --card-hi: #1e2024;
+  --card-soft: #1b1d21;
+  --card-line: rgba(255, 255, 255, 8%);
+  --card-line-hover: rgba(255, 255, 255, 16%);
+  --card-bg: linear-gradient(180deg, #17191c, #17191c);
+  --ctrl-bg: linear-gradient(180deg, #17191c, #17191c);
+  --ctrl-bg-hover: linear-gradient(180deg, #1e2024, #1e2024);
+  --ctrl-line: rgba(255, 255, 255, 16%);
+  --ctrl-line-hover: rgba(255, 255, 255, 24%);
+  --ctrl-shadow: none;
+  --ctrl-shadow-hover: none;
+
+  --r-window: 16px;
+  --r-panel: 12px;
+  --r-card: 12px;
+  --r-row: 10px;
+  --r-tile: 9px;
+  --r-ctrl: 8px;
+  --r-chip: 999px;
+  --r-pop: 10px;
+  --r-pill: 999px;
+}
+
+.theme-minimal-light {
+  --bg: #f4f5f7;
+  --desk-solid: #f4f5f7;
+  --wallpaper-fill: #f4f5f7;
+
+  --ink: #14171c;
+  --ink-2: #565d69;
+  --ink-3: #8b929e;
+  --ink-4: #8b929e;
+
+  --accent: #2f6fe4;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(47, 111, 228, 10%);
+  --focus: #2f6fe4;
+
+  --good: #1e9e5c;
+  --mid: #2f6fe4;
+  --low: #d64a4a;
+  --sleep: #b37a12;
+  --ink-good: #1e9e5c;
+  --ink-low: #d64a4a;
+  --ink-sleep: #b37a12;
+
+  --line: rgba(15, 23, 42, 8%);
+  --line-strong: rgba(15, 23, 42, 17%);
+
+  --card: #ffffff;
+  --card-hi: #eef0f3;
+  --card-soft: #f1f3f5;
+  --card-line: rgba(15, 23, 42, 8%);
+  --card-line-hover: rgba(15, 23, 42, 17%);
+  --card-bg: linear-gradient(180deg, #ffffff, #ffffff);
+  --ctrl-bg: linear-gradient(180deg, #ffffff, #ffffff);
+  --ctrl-bg-hover: linear-gradient(180deg, #eef0f3, #eef0f3);
+  --ctrl-line: rgba(15, 23, 42, 17%);
+  --ctrl-line-hover: rgba(15, 23, 42, 28%);
+  --ctrl-shadow: none;
+  --ctrl-shadow-hover: none;
+}
+
+/* 极简模式补充控件 token */
+.theme-minimal {
+  --seg-bg: linear-gradient(180deg, #1e2024, #1e2024);
+  --seg-line: rgba(255, 255, 255, 8%);
+  --seg-on-bg: linear-gradient(180deg, #2c3037, #2c3037);
+  --seg-on-line: rgba(255, 255, 255, 16%);
+  --seg-on-shadow: none;
+  --seg-shadow: none;
+  --toggle-track: #282b31;
+  --toggle-line: rgba(255, 255, 255, 16%);
+  --toggle-knob: #ffffff;
+  --menu-solid: #17191c;
+  --danger-bg: rgba(239, 107, 107, 12%);
+  --danger-line: rgba(239, 107, 107, 30%);
+  --live-bg: rgba(67, 199, 133, 14%);
+  --gray: #747b87;
+  --faint: #747b87;
+  --batt-good: #43c785;
+  --batt-mid: #5b9df5;
+  --batt-low: #ef6b6b;
+  --batt-faint: #747b87;
+  --green-text: #43c785;
+  --red-text: #ef6b6b;
+  --amber-text: #d9a441;
+  --ink-mid: #5b9df5;
+  --ink-good: #43c785;
+  --ink-low: #ef6b6b;
+  --ink-sleep: #d9a441;
+  --window-stroke: rgba(255, 255, 255, 8%);
+  --win-line: rgba(255, 255, 255, 8%);
+  --sidebar-bg: #141517;
+  --sidebar-line: inset -1px 0 0 rgba(255, 255, 255, 7.5%);
+  --shadow-float: 0 0 0 rgba(0, 0, 0, 0%);
+  --card-shadow: none;
+  --card-shadow-hover: none;
+  --ctrl-shadow: none;
+  --ctrl-shadow-hover: none;
+  --switch-bg: #17191c;
+  --switch-fg: #f1f3f6;
+  --sel: rgba(91, 157, 245, 13%);
+  --thumb: rgba(255, 255, 255, 28%);
+  --nav-hover: rgba(255, 255, 255, 5%);
+  --nav-hover-line: rgba(255, 255, 255, 10%);
+  --nav-on-bg: linear-gradient(180deg, #2c3037, #2c3037);
+  --nav-on-line: rgba(255, 255, 255, 16%);
+  --nav-on-shadow: none;
+  --stepper-hover: rgba(255, 255, 255, 5%);
+  --chip-bg-mix: rgba(255, 255, 255, 6%);
+  --chip-text-mix: #f1f3f6;
+  --desk-solid: #111214;
+  --bg-lift: #111214;
+  --paper: #17191c;
+  --pcard-bg: linear-gradient(180deg, #17191c, #17191c);
+}
+.theme-minimal-light {
+  --seg-bg: linear-gradient(180deg, #eef0f3, #eef0f3);
+  --seg-line: rgba(15, 23, 42, 8%);
+  --seg-on-bg: linear-gradient(180deg, #ffffff, #ffffff);
+  --seg-on-line: rgba(15, 23, 42, 17%);
+  --toggle-track: #e3e6eb;
+  --toggle-line: rgba(15, 23, 42, 17%);
+  --toggle-knob: #ffffff;
+  --menu-solid: #ffffff;
+  --gray: #8b929e;
+  --faint: #8b929e;
+  --batt-good: #1e9e5c;
+  --batt-mid: #2f6fe4;
+  --batt-low: #d64a4a;
+  --batt-faint: #8b929e;
+  --green-text: #1e9e5c;
+  --red-text: #d64a4a;
+  --amber-text: #b37a12;
+  --ink-mid: #2f6fe4;
+  --ink-good: #1e9e5c;
+  --ink-low: #d64a4a;
+  --ink-sleep: #b37a12;
+  --window-stroke: rgba(15, 23, 42, 8%);
+  --win-line: rgba(15, 23, 42, 8%);
+  --switch-bg: #ffffff;
+  --switch-fg: #14171c;
+  --sel: rgba(47, 111, 228, 10%);
+  --thumb: rgba(15, 23, 42, 18%);
+  --desk-solid: #f4f5f7;
+  --bg-lift: #f4f5f7;
+  --paper: #ffffff;
+  --pcard-bg: linear-gradient(180deg, #ffffff, #ffffff);
+}

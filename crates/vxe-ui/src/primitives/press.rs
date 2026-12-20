@@ -308,6 +308,11 @@ impl<E: Element> Element for Pressed<E> {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if crate::motion::instant_buttons() {
+            self.child
+                .paint(id, inspector, bounds, layout, child, window, cx);
+            return;
+        }
         let state = window.with_element_state(
             id.expect("press always supplies an ID"),
             |state: Option<Rc<Cell<Press>>>, _| {
@@ -315,7 +320,9 @@ impl<E: Element> Element for Pressed<E> {
                 (state.clone(), state)
             },
         );
-        let reduced = self.metrics.reduced_motion || cx.reduce_motion();
+        let reduced = self.metrics.reduced_motion
+            || cx.reduce_motion()
+            || crate::motion::instant_buttons();
         let frame = state.get().sample(Instant::now(), reduced);
         if frame.moving {
             window.request_animation_frame();
@@ -326,7 +333,7 @@ impl<E: Element> Element for Pressed<E> {
                 Press::Rest
             });
         }
-        listen(window, hit, state, self.metrics.reduced_motion);
+        listen(window, hit, state, reduced);
         if let Some(parts) = &self.parts {
             parts.0.set((bounds.center(), frame.scale));
         }

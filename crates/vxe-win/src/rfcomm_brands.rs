@@ -6,32 +6,14 @@
 use windows::core::GUID;
 
 use crate::bleadv::TwsReading;
+use crate::util::crc16_modbus;
 
-/// Nothing/CMF 厂商服务 UUID。
-pub const NOTHING_SPP_UUID: &str = "aeac4a03-dff5-498f-843a-34487cf133eb";
+/// Nothing/CMF 厂商服务 GUID。
 pub const NOTHING_SERVICE_GUID: GUID = GUID::from_u128(0xAEAC4A03_DFF5_498F_843A_34487CF133EB);
-/// Sony Headphones Connect（V1）。
-pub const SONY_SPP_UUID: &str = "96cc203e-5068-46ad-b32d-e316f5e069ba";
+/// Sony Headphones Connect（V1）GUID。
 pub const SONY_SERVICE_GUID: GUID = GUID::from_u128(0x96CC203E_5068_46AD_B32D_E316F5E069BA);
-/// Sony Sound Connect（V2）。
-pub const SONY_SPP_UUID_V2: &str = "956c7b26-d49a-4ba8-b03f-b17d393cb6e2";
+/// Sony Sound Connect（V2）GUID。
 pub const SONY_V2_SERVICE_GUID: GUID = GUID::from_u128(0x956C7B26_D49A_4BA8_B03F_B17D393CB6E2);
-
-/// CRC-16/MODBUS：反射多项式 `0xA001`，初值 `0xFFFF`。
-pub fn crc16_modbus(data: &[u8]) -> u16 {
-    let mut crc = 0xFFFFu16;
-    for &byte in data {
-        crc ^= u16::from(byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xA001
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    crc
-}
 
 /// Nothing 电量查询：`55 60 01 07 C0 00 00 seq` + CRC16/MODBUS 小端。
 pub fn nothing_request(seq: u8) -> Vec<u8> {
@@ -383,6 +365,7 @@ pub fn parse_soundcore_level(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::crc16_modbus;
 
     #[test]
     fn sony_battery_requests_use_generation_and_cell_type() {

@@ -321,6 +321,11 @@
       "vid": "0B05",
       "pid": "1AD3",
       "wired_pid": ""
+    },
+    {
+      "vid": "0B05",
+      "pid": "1CAC",
+      "wired_pid": ""
     }
   ],
   "match": {
@@ -422,6 +427,11 @@
     {
       "vid": "0B05",
       "pid": "1A68",
+      "wired_pid": ""
+    },
+    {
+      "vid": "0B05",
+      "pid": "1949",
       "wired_pid": ""
     }
   ],
@@ -816,7 +826,7 @@
       "add": 0.0,
       "mask": null,
       "anchor": null,
-      "frame": 1
+      "frame": 0
     },
     "charging": {
       "offset": 5,
@@ -824,7 +834,7 @@
       "when_charging": 1,
       "mask": null,
       "anchor": null,
-      "frame": 3
+      "frame": 1
     }
   },
   "sampling": {
@@ -1261,6 +1271,11 @@
       "vid": "373B",
       "pid": "12D6",
       "wired_pid": ""
+    },
+    {
+      "vid": "10D6",
+      "pid": "B011",
+      "wired_pid": ""
     }
   ],
   "match": {
@@ -1428,6 +1443,11 @@
       "vid": "373B",
       "pid": "124F",
       "wired_pid": ""
+    },
+    {
+      "vid": "373B",
+      "pid": "12F5",
+      "wired_pid": ""
     }
   ],
   "match": {
@@ -1510,6 +1530,11 @@
     {
       "vid": "373B",
       "pid": "1012",
+      "wired_pid": ""
+    },
+    {
+      "vid": "373B",
+      "pid": "305F",
       "wired_pid": ""
     }
   ],
@@ -2116,6 +2141,16 @@
     {
       "vid": "20BC",
       "pid": "518D",
+      "wired_pid": ""
+    },
+    {
+      "vid": "20BC",
+      "pid": "5127",
+      "wired_pid": ""
+    },
+    {
+      "vid": "20BC",
+      "pid": "5128",
       "wired_pid": ""
     }
   ],
@@ -2774,6 +2809,11 @@
       "vid": "1D57",
       "pid": "212C",
       "wired_pid": ""
+    },
+    {
+      "vid": "1D57",
+      "pid": "FA2A",
+      "wired_pid": ""
     }
   ],
   "passive": {
@@ -3036,6 +3076,31 @@
     {
       "vid": "372E",
       "pid": "108D",
+      "wired_pid": ""
+    },
+    {
+      "vid": "372E",
+      "pid": "1019",
+      "wired_pid": ""
+    },
+    {
+      "vid": "372E",
+      "pid": "102A",
+      "wired_pid": ""
+    },
+    {
+      "vid": "372E",
+      "pid": "101F",
+      "wired_pid": ""
+    },
+    {
+      "vid": "372E",
+      "pid": "1033",
+      "wired_pid": ""
+    },
+    {
+      "vid": "372E",
+      "pid": "1055",
       "wired_pid": ""
     }
   ],
@@ -3375,6 +3440,61 @@
     {
       "vid": "04B4",
       "pid": "2412",
+      "wired_pid": ""
+    },
+    {
+      "vid": "04B4",
+      "pid": "2410",
+      "wired_pid": ""
+    },
+    {
+      "vid": "04B4",
+      "pid": "2411",
+      "wired_pid": ""
+    },
+    {
+      "vid": "04B4",
+      "pid": "2413",
+      "wired_pid": ""
+    },
+    {
+      "vid": "04B4",
+      "pid": "2414",
+      "wired_pid": ""
+    },
+    {
+      "vid": "04B4",
+      "pid": "2415",
+      "wired_pid": ""
+    },
+    {
+      "vid": "04B5",
+      "pid": "2410",
+      "wired_pid": ""
+    },
+    {
+      "vid": "04B5",
+      "pid": "2411",
+      "wired_pid": ""
+    },
+    {
+      "vid": "04B5",
+      "pid": "2412",
+      "wired_pid": ""
+    },
+    {
+      "vid": "04B5",
+      "pid": "2413",
+      "wired_pid": ""
+    },
+    {
+      "vid": "04B5",
+      "pid": "2414",
+      "wired_pid": ""
+    },
+    {
+      "vid": "04B5",
+      "pid": "2415",
       "wired_pid": ""
     }
   ],
@@ -4153,6 +4273,21 @@
       "vid": "320F",
       "pid": "706E",
       "wired_pid": ""
+    },
+    {
+      "vid": "320F",
+      "pid": "706B",
+      "wired_pid": ""
+    },
+    {
+      "vid": "38EE",
+      "pid": "000C",
+      "wired_pid": ""
+    },
+    {
+      "vid": "38EE",
+      "pid": "000F",
+      "wired_pid": ""
     }
   ],
   "match": {
@@ -4661,6 +4796,21 @@
       "vid": "03F0",
       "pid": "03C6",
       "wired_pid": ""
+    },
+    {
+      "vid": "03F0",
+      "pid": "01BF",
+      "wired_pid": ""
+    },
+    {
+      "vid": "03F0",
+      "pid": "01C5",
+      "wired_pid": ""
+    },
+    {
+      "vid": "03F0",
+      "pid": "0FAE",
+      "wired_pid": ""
     }
   ],
   "match": {
@@ -4945,6 +5095,16 @@
     {
       "vid": "03F0",
       "pid": "0F98",
+      "wired_pid": ""
+    },
+    {
+      "vid": "03F0",
+      "pid": "0AB5",
+      "wired_pid": ""
+    },
+    {
+      "vid": "03F0",
+      "pid": "06BF",
       "wired_pid": ""
     }
   ],
@@ -5795,6 +5955,31 @@
       "vid": "37B0",
       "pid": "0010",
       "wired_pid": ""
+    },
+    {
+      "vid": "37B0",
+      "pid": "0007",
+      "wired_pid": ""
+    },
+    {
+      "vid": "37B0",
+      "pid": "000D",
+      "wired_pid": ""
+    },
+    {
+      "vid": "37B0",
+      "pid": "000E",
+      "wired_pid": ""
+    },
+    {
+      "vid": "373E",
+      "pid": "0066",
+      "wired_pid": ""
+    },
+    {
+      "vid": "373E",
+      "pid": "0067",
+      "wired_pid": ""
     }
   ],
   "match": {
@@ -6077,6 +6262,11 @@
     {
       "vid": "088D",
       "pid": "052F",
+      "wired_pid": ""
+    },
+    {
+      "vid": "088D",
+      "pid": "052E",
       "wired_pid": ""
     }
   ],
@@ -6551,18 +6741,23 @@
   "schema_version": 1,
   "source": "builtin-snapshot",
   "enabled": true,
-  "notes": "myfinder：41E4:2001 / FF04:0002；20 字节 13 4A 01..5E，电量[5]、[6]=16 充电。",
+  "notes": "myfinder 与 wushuai0802：41E4:2001 同一物理接收器在唯一 FF04:0002 或 FF02:0002 上取单一 ID 13、双向 20 字节；13 4A 01..5E，电量[5]、[6]=16 充电。",
   "known_ids": [
     {
       "vid": "41E4",
       "pid": "2001",
+      "wired_pid": ""
+    },
+    {
+      "vid": "41E4",
+      "pid": "2004",
       "wired_pid": ""
     }
   ],
   "match": {
     "usage_page": 65284,
     "usage": 2,
-    "ignore_usage_page": false,
+    "ignore_usage_page": true,
     "require_pid_hit": false
   },
   "request": {
@@ -6842,7 +7037,7 @@
   "schema_version": 1,
   "source": "builtin-snapshot",
   "enabled": true,
-  "notes": "来源 Voltide（myfinder-device-battery#61 实机抓包）：FF90 口 64 字节 55 65 01（与 ATK N9V2 同帧）；回包 55 65 PP SS…，电量 offset 2，offset 3 = 2 放电 / 3 充电 / 4 满。伴生 3837:6008 灯效口不用管。",
+  "notes": "来源 Voltide（myfinder-device-battery#61 实机抓包）与 wushuai0802 mchose_headset：FF90:0001 口双向 64 字节 55 65 01；回包 55 65 PP SS…，电量 offset 2，状态 offset 3=02 放电 / 00/03 外接电冻结 / 04 满电（仅 V9 PRO 且 100）/ 1A 关机；291D:385D 上 S9 PRO/G9/V9 等 BLK P1 型号不支持，按产品名门控。伴生 3837:6008 灯效口不用管。",
   "known_ids": [
     {
       "vid": "3837",
@@ -6863,11 +7058,16 @@
       "vid": "3837",
       "pid": "6045",
       "wired_pid": ""
+    },
+    {
+      "vid": "3837",
+      "pid": "6009",
+      "wired_pid": ""
     }
   ],
   "match": {
     "usage_page": 65424,
-    "usage": null,
+    "usage": 1,
     "ignore_usage_page": false,
     "require_pid_hit": false
   },
@@ -6878,8 +7078,8 @@
       101,
       1
     ],
-    "out_len": null,
-    "in_len": null,
+    "out_len": 64,
+    "in_len": 64,
     "report_id": null,
     "read_matching": false,
     "write_mode": "write_file",
@@ -7129,6 +7329,11 @@
     {
       "vid": "1915",
       "pid": "AE1C",
+      "wired_pid": ""
+    },
+    {
+      "vid": "1915",
+      "pid": "AE11",
       "wired_pid": ""
     }
   ],
@@ -7616,6 +7821,41 @@
       "vid": "24AE",
       "pid": "1417",
       "wired_pid": ""
+    },
+    {
+      "vid": "24AE",
+      "pid": "145B",
+      "wired_pid": ""
+    },
+    {
+      "vid": "24AE",
+      "pid": "1466",
+      "wired_pid": ""
+    },
+    {
+      "vid": "24AE",
+      "pid": "1B0F",
+      "wired_pid": ""
+    },
+    {
+      "vid": "24AE",
+      "pid": "1B11",
+      "wired_pid": ""
+    },
+    {
+      "vid": "24AE",
+      "pid": "1B13",
+      "wired_pid": ""
+    },
+    {
+      "vid": "24AE",
+      "pid": "465B",
+      "wired_pid": ""
+    },
+    {
+      "vid": "24AE",
+      "pid": "4666",
+      "wired_pid": ""
     }
   ],
   "passive": {
@@ -7710,6 +7950,21 @@
     {
       "vid": "1532",
       "pid": "0565",
+      "wired_pid": ""
+    },
+    {
+      "vid": "1532",
+      "pid": "0528",
+      "wired_pid": ""
+    },
+    {
+      "vid": "1532",
+      "pid": "053A",
+      "wired_pid": ""
+    },
+    {
+      "vid": "1532",
+      "pid": "0552",
       "wired_pid": ""
     }
   ],
@@ -8020,6 +8275,16 @@
       "vid": "3151",
       "pid": "5042",
       "wired_pid": ""
+    },
+    {
+      "vid": "3151",
+      "pid": "4015",
+      "wired_pid": ""
+    },
+    {
+      "vid": "3151",
+      "pid": "5043",
+      "wired_pid": ""
     }
   ],
   "match": {
@@ -8180,6 +8445,11 @@
       "vid": "3554",
       "pid": "F5F7",
       "wired_pid": "F5F6"
+    },
+    {
+      "vid": "3554",
+      "pid": "F5F4",
+      "wired_pid": ""
     }
   ],
   "match": {
@@ -8708,6 +8978,11 @@
       "vid": "1038",
       "pid": "2298",
       "wired_pid": ""
+    },
+    {
+      "vid": "1038",
+      "pid": "22AB",
+      "wired_pid": ""
     }
   ],
   "match": {
@@ -8977,6 +9252,11 @@
       "vid": "1038",
       "pid": "12E5",
       "wired_pid": ""
+    },
+    {
+      "vid": "1038",
+      "pid": "225D",
+      "wired_pid": ""
     }
   ],
   "match": {
@@ -9219,6 +9499,11 @@
       "vid": "3057",
       "pid": "1013",
       "wired_pid": ""
+    },
+    {
+      "vid": "3057",
+      "pid": "2002",
+      "wired_pid": ""
     }
   ],
   "match": {
@@ -9318,6 +9603,11 @@
     {
       "vid": "391D",
       "pid": "2A02",
+      "wired_pid": ""
+    },
+    {
+      "vid": "258A",
+      "pid": "02D7",
       "wired_pid": ""
     }
   ],
@@ -9502,6 +9792,46 @@
     {
       "vid": "391D",
       "pid": "1026",
+      "wired_pid": ""
+    },
+    {
+      "vid": "391D",
+      "pid": "1A20",
+      "wired_pid": ""
+    },
+    {
+      "vid": "391D",
+      "pid": "1A21",
+      "wired_pid": ""
+    },
+    {
+      "vid": "391D",
+      "pid": "1A22",
+      "wired_pid": ""
+    },
+    {
+      "vid": "391D",
+      "pid": "1A35",
+      "wired_pid": ""
+    },
+    {
+      "vid": "391D",
+      "pid": "1A36",
+      "wired_pid": ""
+    },
+    {
+      "vid": "391D",
+      "pid": "1A3B",
+      "wired_pid": ""
+    },
+    {
+      "vid": "391D",
+      "pid": "1A3C",
+      "wired_pid": ""
+    },
+    {
+      "vid": "391D",
+      "pid": "1A3E",
       "wired_pid": ""
     }
   ],
@@ -10282,11 +10612,6 @@
     },
     {
       "vid": "36A7",
-      "pid": "A887",
-      "wired_pid": ""
-    },
-    {
-      "vid": "36A7",
       "pid": "A868",
       "wired_pid": ""
     }
@@ -10458,6 +10783,11 @@
     {
       "vid": "36F9",
       "pid": "",
+      "wired_pid": ""
+    },
+    {
+      "vid": "36F9",
+      "pid": "F008",
       "wired_pid": ""
     }
   ],

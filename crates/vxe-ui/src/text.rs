@@ -113,11 +113,6 @@ impl TextSpec {
         self
     }
 
-    pub fn with_family(mut self, family: &'static str) -> Self {
-        self.family = family;
-        self
-    }
-
     /// Apply a surface's zoom: `size = design_px × zoom` (18 × 0.8 = 14.4).
     pub fn scaled(self, metrics: Metrics) -> Self {
         Self {
@@ -166,34 +161,14 @@ impl TextSpec {
         Self::new(FONT_BODY, FS_MAIN_TITLE, FontWeight::BOLD)
     }
 
-    /// Main-window h2 (22, 700).
-    pub fn main_h2() -> Self {
-        Self::new(FONT_BODY, FS_MAIN_H2, FontWeight::BOLD)
-    }
-
-    /// Main-window label (20, 400).
-    pub fn main_label() -> Self {
-        Self::new(FONT_BODY, FS_MAIN_LABEL, FontWeight::NORMAL)
-    }
-
     /// Main-window body (17, 400).
     pub fn main_body() -> Self {
         Self::new(FONT_BODY, FS_MAIN_BODY, FontWeight::NORMAL)
     }
 
-    /// Main-window hint (15, 400).
-    pub fn main_hint() -> Self {
-        Self::new(FONT_BODY, FS_MAIN_HINT, FontWeight::NORMAL)
-    }
-
     /// Main-window micro (14, 400).
     pub fn main_micro() -> Self {
         Self::new(FONT_BODY, FS_MAIN_MICRO, FontWeight::NORMAL)
-    }
-
-    /// Main-window numeric run (17, 400, Segoe UI).
-    pub fn main_num() -> Self {
-        Self::new(FONT_NUM, FS_MAIN_BODY, FontWeight::NORMAL)
     }
 }
 

@@ -150,6 +150,38 @@ pub fn read_level(addr: &str) -> Option<u8> {
     find(addr).map(|device| device.level)
 }
 
+/// 诊断用：只读查询目标蓝牙音频设备的 Windows 系统属性。
+pub fn diagnose_target(addr: &str) -> crate::diag::TargetProbe {
+    use crate::diag::TargetProbe;
+    let want = normalize_addr(addr);
+    if want.is_empty() {
+        return TargetProbe::offline("配置缺少蓝牙地址（bt_addr）");
+    }
+    if let Some(device) = read_all()
+        .into_iter()
+        .find(|item| normalize_addr(&item.addr) == want)
+    {
+        return TargetProbe::present(
+            Ok(Some((device.level, false))),
+            format!(
+                "Windows 蓝牙系统属性 API 返回电量 {}%（{}）；只读 cfgmgr32 属性，无收发帧",
+                device.level, device.label
+            ),
+        );
+    }
+    let present = present_addrs()
+        .into_iter()
+        .any(|(found, _)| normalize_addr(&found) == want);
+    if present {
+        TargetProbe::present(
+            Ok(None),
+            "蓝牙设备节点在场，但系统蓝牙电量属性未上报（未连接/耳机回仓/系统未刷新）",
+        )
+    } else {
+        TargetProbe::offline("系统蓝牙设备枚举未找到该地址（离线/未配对/已移除）")
+    }
+}
+
 /// 当前在位的蓝牙设备 `(地址, 名称)`，不要求上报电量。
 ///
 /// RFCOMM 通道得自己连上去问，Windows 不给电量属性的设备也可能在 SPP 上提供电量，

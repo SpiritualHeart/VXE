@@ -83,7 +83,9 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// Creation handshake budget.
 pub const READY_TIMEOUT: Duration = Duration::from_millis(750);
 /// How long the worker waits for the paint gate before giving up on the reveal.
-const GO_TIMEOUT: Duration = Duration::from_millis(3_000);
+/// Must outlast the main view's pre-bake wait (up to 160 × 25 ms) so a slow
+/// cold bake doesn't close the overlay before `complete()` sends the gate.
+const GO_TIMEOUT: Duration = Duration::from_millis(8_000);
 /// One frame of slack after the paint gate before the region starts moving.
 const PAINT_FLOOR_MS: u64 = 16;
 

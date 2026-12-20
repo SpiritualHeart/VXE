@@ -41,19 +41,18 @@ pub use geometry::{clamp, finite_or, js_max, js_min};
 pub use identity::{HardwareRefs, device_ident, is_same_device};
 pub use metrics::{
     ALERT_HEIGHT, ALERT_WIDTH, POPUP_WIDTH, Size, SurfaceScaleKind, TOOLTIP_WIDTH, alert_size,
-    popup_design_height, popup_design_height_for_count, popup_height, popup_height_for_count,
-    surface_scale, tooltip_design_height, tooltip_height, tooltip_width,
+    minimal_tooltip_design_height, minimal_tooltip_height, popup_design_height,
+    popup_design_height_for_count, surface_scale, tooltip_design_height, tooltip_height,
+    tooltip_width,
 };
 pub use order::{Identified, reorder_subset};
 pub use photo_layout::{
     CardImageBox, DEVICES_AVAILABLE_H, OVERVIEW_CARD_ASPECT, OVERVIEW_HEIGHT, OVERVIEW_WIDTH,
-    OverviewFit, PHOTO_GAP, card_image_box, devices_row_height, overview_fit, overview_fit_layout,
+    OverviewFit, PHOTO_GAP, card_image_box, fixed_grid_fit, overview_fit, overview_fit_layout,
 };
 pub use stats::{
     BatteryState, DeviceStats, DeviceStatus, DisplayLevel, level_of, level_text, round_half_even,
     state_text, stats,
 };
-pub use subsets::{
-    DeviceDisplay, filter_devices_by_display, filter_statuses_by_display, photo_card_ids,
-};
+pub use subsets::{DeviceDisplay, filter_devices_by_display};
 pub use wallpaper_layout::{WallpaperGeometry, wallpaper_geometry};

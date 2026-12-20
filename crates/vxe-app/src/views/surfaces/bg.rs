@@ -34,7 +34,8 @@ use vxe_ui::icons::LineIconName;
 use vxe_ui::metrics::Metrics;
 use vxe_ui::primitives::{
     ButtonSize, ControlStyle, HintTone, PillButtonVariant, RowSize, ScrollThumbGeometry,
-    SegmentedOption, TextField, editable_stepper, icon_button, pill_button, scroll_delta_px,
+    SegmentedOption, TextField, editable_stepper, icon_button, pill_button,
+    pill_button_fill_compact, scroll_delta_px,
     scroll_thumb_geometry, segmented, setting_row, stepper, stepper_direction_for_wheel,
     text_field,
 };
@@ -53,6 +54,7 @@ use crate::views::{AuxiliaryBackdrop, main_geometry, panel_extent, window_motion
 /// Design width.
 pub const BG_WIDTH: f32 = 400.0;
 /// Design height.
+#[cfg(test)]
 pub const BG_HEIGHT: f32 = 630.0;
 /// Window corner radius.
 pub const BG_RADIUS: f32 = 18.0;
@@ -61,6 +63,7 @@ pub const BG_HEADER_H: f32 = 64.0;
 /// Fixed preview block height (label + 1040:720 preview + actions).
 pub const BG_PREVIEW_BLOCK_H: f32 = 287.0;
 /// Scrolling parameter viewport.
+#[cfg(test)]
 pub const BG_BODY_H: f32 = 195.0;
 /// Footer height (status line + actions).
 pub const BG_FOOTER_H: f32 = 84.0;
@@ -428,7 +431,16 @@ pub struct BgEditorView {
     rotated_for: Option<u16>,
     preview: Option<Arc<RenderImage>>,
     preview_key: Option<PreviewKey>,
+    /// Key of the background bake currently requested, and its result channel.
+    preview_pending: Option<PreviewKey>,
+    preview_rx: Option<Receiver<(PreviewKey, Arc<RenderImage>)>>,
+    preview_pumping: bool,
+    /// Bumped whenever the preview source changes; in-flight loads compare it.
+    source_epoch: u64,
+    source_loaded: bool,
+    source_loading: bool,
     backdrop: AuxiliaryBackdrop,
+    resize_gate: crate::views::ResizeBakeGate,
     /// Active preview drag: (pointer x, pointer y, start dx, start dy).
     drag_origin: Option<(f32, f32, f32, f32)>,
     _state_observation: Subscription,
@@ -448,7 +460,7 @@ impl BgEditorView {
         let (theme, mut draft) = {
             let app = state.read(cx);
             let store = &app.store;
-            let extent = panel_extent(main_geometry(cx), store.ui_scale() as f32);
+            let extent = panel_extent(main_geometry(cx), app.ui_scale());
             let (dx, dy) = store.background_offsets(extent);
             (
                 Theme::from_id(app.theme),
@@ -468,13 +480,12 @@ impl BgEditorView {
             .and_then(Value::as_f64)
             .unwrap_or(0.0) as f32;
         draft.rotation = snap_rotation(rotation);
-        let preview_source = images::read_background_preview();
-        let has_image = preview_source.is_some();
-        let source = preview_source
-            .map(Arc::new)
-            .or_else(shared_wallpaper)
-            .unwrap_or_else(|| Arc::new(fallback_wallpaper(theme)));
+        // Decoding background.dat can take tens of ms; the first render loads
+        // it on the background executor (see `ensure_source_loaded`).
+        let has_image = images::background_exists();
         draft.has_image = has_image;
+        let source = shared_wallpaper()
+            .unwrap_or_else(|| Arc::new(crate::views::fallback_wallpaper(theme)));
         println!(
             "[bg] view ratio={:.2} dx={} dy={} blur={} dim={} rot={} custom={}",
             draft.ratio, draft.dx, draft.dy, draft.blur, draft.dim, draft.rotation, has_image
@@ -544,7 +555,14 @@ impl BgEditorView {
             rotated_for: None,
             preview: None,
             preview_key: None,
+            preview_pending: None,
+            preview_rx: None,
+            preview_pumping: false,
+            source_epoch: 0,
+            source_loaded: false,
+            source_loading: false,
             backdrop: AuxiliaryBackdrop::default(),
+            resize_gate: crate::views::ResizeBakeGate::new(),
             drag_origin: None,
             _state_observation: observation,
         }
@@ -624,7 +642,10 @@ impl BgEditorView {
         blur_scale: f32,
         panel: (f32, f32),
         window: &Window,
+        cx: &mut Context<Self>,
     ) -> Option<Arc<RenderImage>> {
+        self.ensure_source_loaded(cx);
+        self.poll_preview_worker(window);
         let mut wallpaper = self
             .draft
             .wallpaper_params(theme.is_dark())
@@ -633,36 +654,155 @@ impl BgEditorView {
         if self.preview.is_some() && self.preview_key == Some(key) {
             return self.preview.clone();
         }
-        let source = self.preview_source();
-        wallpaper.bg_blur *= blur_scale;
-        let preview = glass::bake_window(
-            &source,
-            &theme,
-            pixels.0,
-            pixels.1,
-            1.0,
-            BackgroundParams {
-                wallpaper,
-                custom: self.draft.has_image,
-            },
-        );
-        if let Some(old) = self.preview.replace(preview.clone()) {
-            crate::views::retire_glass_images(window, [old]);
+        if self.preview_pending == Some(key) {
+            // Keep the previous texture on screen until the new bake lands.
+            return self.preview.clone();
         }
-        self.preview_key = Some(key);
-        Some(preview)
+        wallpaper.bg_blur *= blur_scale;
+        let params = BackgroundParams {
+            wallpaper,
+            custom: self.draft.has_image,
+        };
+        let source = Arc::clone(&self.source);
+        let rotation = self.draft.rotation;
+        let worker_source = Arc::clone(&source);
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("vxe-bg-preview".to_owned())
+            .spawn(move || {
+                let source = if rotation == 0 {
+                    worker_source
+                } else {
+                    Arc::new(rotate_source(&worker_source, rotation))
+                };
+                let preview = glass::bake_window(&source, &theme, pixels.0, pixels.1, 1.0, params);
+                let _ = sender.send((key, preview));
+            });
+        match spawned {
+            Ok(_) => {
+                self.preview_pending = Some(key);
+                self.preview_rx = Some(receiver);
+                self.pump_preview(cx);
+            }
+            Err(_) => {
+                // Fall back to an inline bake if the worker thread can't start.
+                let source = if rotation == 0 {
+                    source
+                } else {
+                    Arc::new(rotate_source(&source, rotation))
+                };
+                let preview = glass::bake_window(&source, &theme, pixels.0, pixels.1, 1.0, params);
+                if let Some(old) = self.preview.replace(preview.clone()) {
+                    crate::views::retire_glass_images(window, [old]);
+                }
+                self.preview_key = Some(key);
+                return Some(preview);
+            }
+        }
+        self.preview.clone()
+    }
+
+    /// Decode the saved custom wallpaper once on the background executor.
+    fn ensure_source_loaded(&mut self, cx: &mut Context<Self>) {
+        if !self.draft.has_image || self.source_loaded || self.source_loading {
+            return;
+        }
+        self.source_loading = true;
+        let epoch = self.source_epoch;
+        cx.spawn(async move |view, cx| {
+            let source = cx
+                .background_executor()
+                .spawn(async { images::read_background_preview() })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.source_loading = false;
+                view.source_loaded = true;
+                if view.source_epoch != epoch {
+                    return;
+                }
+                if let Some(source) = source {
+                    view.source = Arc::new(source);
+                    view.invalidate_preview();
+                } else {
+                    view.draft.set_has_image(false);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn poll_preview_worker(&mut self, window: &Window) {
+        let Some(receiver) = self.preview_rx.as_ref() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok((key, preview)) => {
+                self.preview_rx = None;
+                if self.preview_pending != Some(key) {
+                    // A newer request replaced this bake; the next render starts it.
+                    self.preview_pending = None;
+                    return;
+                }
+                self.preview_pending = None;
+                if let Some(old) = self.preview.replace(preview) {
+                    crate::views::retire_glass_images(window, [old]);
+                }
+                self.preview_key = Some(key);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.preview_rx = None;
+                self.preview_pending = None;
+            }
+        }
+    }
+
+    /// Wake the view while a preview bake is in flight so the result is picked up.
+    fn pump_preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview_pumping {
+            return;
+        }
+        self.preview_pumping = true;
+        cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                let keep = view
+                    .update(cx, |view, cx| {
+                        let waiting = view.preview_rx.is_some();
+                        if waiting {
+                            cx.notify();
+                        } else {
+                            view.preview_pumping = false;
+                        }
+                        waiting
+                    })
+                    .unwrap_or_default();
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn invalidate_preview(&mut self) {
         self.rotated = None;
         self.rotated_for = None;
         self.preview_key = None;
+        self.preview_pending = None;
+        self.preview_rx = None;
+        self.source_epoch = self.source_epoch.wrapping_add(1);
     }
 
     /// Restore the shared built-in wallpaper for the preview.
     fn use_builtin_source(&mut self, cx: &Context<Self>) {
         let theme = Theme::from_id(self.state.read(cx).theme);
-        self.source = shared_wallpaper().unwrap_or_else(|| Arc::new(fallback_wallpaper(theme)));
+        self.source = shared_wallpaper()
+            .unwrap_or_else(|| Arc::new(crate::views::fallback_wallpaper(theme)));
+        self.source_loaded = true;
         self.invalidate_preview();
     }
 
@@ -754,6 +894,7 @@ impl BgEditorView {
                 self.source = Arc::new(preview);
                 self.draft.has_image = true;
                 self.draft.set_rotation(0.0);
+                self.source_loaded = true;
                 self.invalidate_preview();
                 self.status = format!("图片已就绪 · {}×{}，保存后生效", image.width, image.height);
                 self.image_pending = Some(PendingBg::Set(image));
@@ -884,10 +1025,118 @@ impl BgEditorView {
     }
 }
 
+
+impl BgEditorView {
+    fn render_minimal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let (theme_id, motion) = {
+            let app = self.state.read(cx);
+            (
+                app.theme,
+                window_motion::panel_frame(app, SurfaceId::Bg, window),
+            )
+        };
+        let pal = crate::views::minimal_style::pal(theme_id);
+        let metrics = window_motion::metrics(Metrics::default(), &motion);
+        let ink: Hsla = pal.ink;
+        let ink2: Hsla = pal.ink2;
+        let ink3: Hsla = pal.ink3;
+        let card = div()
+            .relative()
+            .size_full()
+            .rounded(px(metrics.s(16.0)))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.line)
+            .font_family(FONT_BODY)
+            .flex()
+            .flex_col()
+            .p(px(metrics.s(22.0)))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(text_el(
+                                "界面背景",
+                                TextSpec::new(FONT_BODY, 18.0, FontWeight::BOLD),
+                                ink,
+                            ))
+                            .child(
+                                div().mt(px(metrics.s(4.0))).child(text_el(
+                                    "各窗口共用；极简风格固定为纯色背景",
+                                    TextSpec::new(FONT_BODY, 12.5, FontWeight::NORMAL),
+                                    ink3,
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("min-bg-close")
+                            .flex_none()
+                            .size(px(metrics.s(30.0)))
+                            .rounded(px(metrics.s(8.0)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.hover))
+                            .on_click(|_, _, _| {
+                                crate::state::send_global_action(AppAction::Hide(SurfaceId::Bg))
+                            })
+                            .child(vxe_ui::icons::line_icon(
+                                vxe_ui::icons::LineIconName::Close,
+                                metrics.s(14.0),
+                                ink2,
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(metrics.s(8.0)))
+                    .child(vxe_ui::icons::line_icon(
+                        vxe_ui::icons::LineIconName::Sliders,
+                        metrics.s(28.0),
+                        ink3,
+                    ))
+                    .child(text_el(
+                        "极简风格固定为纯色背景",
+                        TextSpec::new(FONT_BODY, 15.0, FontWeight::SEMIBOLD),
+                        ink,
+                    ))
+                    .child(text_el(
+                        "不使用壁纸、磨砂或自定义背景图。",
+                        TextSpec::new(FONT_BODY, 12.5, FontWeight::NORMAL),
+                        ink3,
+                    )),
+            );
+        window_motion::wrap_panel(self.state.read(cx), SurfaceId::Bg, card, &motion, metrics)
+    }
+}
+
 impl Render for BgEditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.state.read(cx).awaiting_panel_bounds(SurfaceId::Bg) {
             return div().size_full();
+        }
+        let minimal = {
+            let app = self.state.read(cx);
+            let minimal = crate::views::minimal_style::is_minimal(&app.store);
+            crate::views::minimal_style::sync_button_motion(minimal);
+            minimal
+        };
+        if minimal {
+            return self.render_minimal(window, cx);
         }
         let (theme, motion) = {
             let app = self.state.read(cx);
@@ -905,14 +1154,38 @@ impl Render for BgEditorView {
             }
         }
         let scale = window.scale_factor();
-        let (backdrop, label) =
-            self.backdrop
-                .panel_texture(theme, window, self.state.read(cx), motion, BG_RADIUS);
+        let settled = self.resize_gate.settled(motion.panel_size(window), cx);
+        let (backdrop, label) = self.backdrop.panel_texture(
+            theme,
+            window,
+            self.state.read(cx),
+            motion,
+            BG_RADIUS,
+            settled,
+        );
         let window_size = motion.panel_size(window);
         let main_geometry = main_geometry(cx);
-        let panel_extent = panel_extent(main_geometry, self.state.read(cx).store.ui_scale() as f32);
-        let (preview_w, preview_h) = preview_size(main_geometry.map(|(size, _)| size));
+        let panel_extent = panel_extent(main_geometry, self.state.read(cx).ui_scale());
+        let (mut preview_w, mut preview_h) = preview_size(main_geometry.map(|(size, _)| size));
+        let design_width = window_size.0 / metrics.zoom;
         let design_height = window_size.1 / metrics.zoom;
+        // Wider windows can grow the preview (up to 360 design px) while the
+        // control rows keep stretching across the body.
+        let extra_w = (design_width - BG_WIDTH).max(0.0);
+        if extra_w > 0.0 {
+            let max_w = (design_width - 44.0).max(preview_w);
+            let grown = (preview_w + extra_w * 0.6).min(360.0).min(max_w);
+            let factor = grown / preview_w;
+            preview_w *= factor;
+            preview_h *= factor;
+        }
+        // Narrow windows shrink the preview instead of overflowing the body.
+        let max_preview_w = (design_width - BG_BODY_INSET * 2.0).max(1.0);
+        if preview_w > max_preview_w {
+            let factor = max_preview_w / preview_w;
+            preview_w *= factor;
+            preview_h *= factor;
+        }
         let fixed_height = BG_HEADER_H + BG_FOOTER_H;
         let preview_padding = BG_PREVIEW_BLOCK_H - BG_PREVIEW_H;
         let available = (design_height - fixed_height).max(0.0);
@@ -920,7 +1193,9 @@ impl Render for BgEditorView {
         let fit = (preview_budget / preview_h).min(1.0);
         let (preview_w, preview_h) = (preview_w * fit, preview_h * fit);
         let preview_block_height = preview_padding + preview_h;
-        let body_height = (available - preview_block_height).clamp(0.0, BG_BODY_H);
+        // The scroll body takes the remaining height (no upper cap): at the
+        // 630 design height it equals BG_BODY_H, taller windows use the space.
+        let body_height = (available - preview_block_height).max(0.0);
         let pixels = (
             (preview_w * scale).round().max(1.0) as u32,
             (preview_h * scale).round().max(1.0) as u32,
@@ -932,7 +1207,7 @@ impl Render for BgEditorView {
             _ => pixels.0 as f32 / (BG_PREVIEW_ASPECT_W * 0.8),
         };
         let preview_extent = (metrics.s(preview_w), metrics.s(preview_h));
-        let preview = self.ensure_preview(theme, pixels, blur_scale, panel_extent, window);
+        let preview = self.ensure_preview(theme, pixels, blur_scale, panel_extent, window, cx);
         let ink: Hsla = tokens.ink().into();
         let ink3: Hsla = tokens.ink3().into();
         let line = tokens.color("card-line");
@@ -1381,13 +1656,15 @@ impl Render for BgEditorView {
         let cancel_entity = entity.clone();
         let preview_entity = entity.clone();
         let save_entity = entity.clone();
+        let footer_pad_x = if design_width < 340.0 { 14.0 } else { 22.0 };
+        let footer_gap = if design_width < 340.0 { 6.0 } else { 10.0 };
         let footer = div()
             .absolute()
             .bottom_0()
             .left_0()
             .right_0()
             .h(px(metrics.s(BG_FOOTER_H)))
-            .px(px(metrics.s(22.0)))
+            .px(px(metrics.s(footer_pad_x)))
             .pt(px(metrics.s(10.0)))
             .pb(px(metrics.s(14.0)))
             .flex()
@@ -1409,8 +1686,8 @@ impl Render for BgEditorView {
             .child(
                 div()
                     .flex()
-                    .gap(px(metrics.s(10.0)))
-                    .child(div().flex_1().flex().justify_center().child(pill_button(
+                    .gap(px(metrics.s(footer_gap)))
+                    .child(div().flex_1().flex().justify_center().child(pill_button_fill_compact(
                         "bg-cancel",
                         "取消",
                         PillButtonVariant::Soft,
@@ -1425,7 +1702,7 @@ impl Render for BgEditorView {
                         },
                         style,
                     )))
-                    .child(div().flex_1().flex().justify_center().child(pill_button(
+                    .child(div().flex_1().flex().justify_center().child(pill_button_fill_compact(
                         "bg-preview",
                         "预览",
                         PillButtonVariant::Soft,
@@ -1440,7 +1717,7 @@ impl Render for BgEditorView {
                         },
                         style,
                     )))
-                    .child(div().flex_1().flex().justify_center().child(pill_button(
+                    .child(div().flex_1().flex().justify_center().child(pill_button_fill_compact(
                         "bg-save",
                         "保存",
                         PillButtonVariant::Primary,
@@ -1554,24 +1831,6 @@ fn rotate_source(source: &RgbaImage, rotation: u16) -> RgbaImage {
         270 => image::imageops::rotate270(source),
         _ => source.clone(),
     }
-}
-
-/// Vertical gradient fallback so the preview still has a picture-like fill.
-fn fallback_wallpaper(theme: Theme) -> RgbaImage {
-    let top = theme.tokens.color("bg");
-    let bottom = theme.tokens.color("card");
-    let width = 256u32;
-    let height = 256u32;
-    RgbaImage::from_fn(width, height, |_, y| {
-        let t = y as f32 / (height - 1) as f32;
-        let channel = |a: f32, b: f32| ((a * (1.0 - t) + b * t).clamp(0.0, 1.0) * 255.0) as u8;
-        image::Rgba([
-            channel(top.r, bottom.r),
-            channel(top.g, bottom.g),
-            channel(top.b, bottom.b),
-            channel(top.a, bottom.a),
-        ])
-    })
 }
 
 // ---------------------------------------------------------------------------

@@ -94,6 +94,7 @@ pub fn band_of(level: Option<f64>, good: f64, warn: f64) -> BatteryBand {
 }
 
 /// 用默认阈值判档。
+#[cfg(test)]
 pub fn band_of_default(level: Option<f64>) -> BatteryBand {
     band_of(level, DEFAULT_GOOD_LEVEL, DEFAULT_WARN_LEVEL)
 }
@@ -114,6 +115,7 @@ pub fn band_color(
 }
 
 /// 出厂配色下的分档色。
+#[cfg(test)]
 pub fn band_color_default(band: BatteryBand) -> ColorKey {
     band_color(band, &BandColors::FACTORY, &BandColors::default())
 }

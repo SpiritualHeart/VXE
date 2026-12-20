@@ -143,15 +143,12 @@ pub fn describe(result: &ReadResult) -> (bool, String) {
             };
             (true, format!("读取成功 · 电量 {level}%{extra}"))
         }
-        (BatteryState::Sleep, _) => (
-            false,
-            "设备没有应答（可能正在休眠，动一下鼠标再试）".to_string(),
-        ),
+        (BatteryState::Sleep, _) => (false, "休眠".to_string()),
         (BatteryState::Absent, _) => (
             false,
             "没读到该设备的电量（蓝牙耳机要先配对并连上）".to_string(),
         ),
-        (BatteryState::Error, _) => (false, "读取失败：该设备可能不支持 HID 电量读取".to_string()),
+        (BatteryState::Error, _) => (false, "读取失败".to_string()),
         _ => (false, "未识别".to_string()),
     }
 }

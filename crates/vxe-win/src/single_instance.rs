@@ -22,12 +22,12 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    FindWindowW, GetMessageW, MSG, MSGFLT_ALLOW, PostQuitMessage, RegisterClassW, SendMessageW,
-    TranslateMessage, UnregisterClassW, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WNDCLASSW, WNDPROC,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    ChangeWindowMessageFilterEx, DefWindowProcW, DestroyWindow, FindWindowW, MSGFLT_ALLOW,
+    PostQuitMessage, SendMessageW, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
 };
 use windows::core::PCWSTR;
+
+use crate::hidden_window::{HiddenWindow, message_loop, wide};
 
 const WINDOW_CLASS: &str = "VXE.SingleInstance.HiddenWindow";
 const OBJECT_PREFIX: &str = r"Local\VXE.";
@@ -226,6 +226,9 @@ fn guard_thread(
         }
     };
     let hwnd = window.hwnd;
+    // UIPI: allow WM_COPYDATA from a lower-integrity second instance.
+    // SAFETY: the window is live; a null CHANGEFILTERSTRUCT is optional.
+    let _ = unsafe { ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None) };
     SINGLE_INSTANCE.with(|slot| {
         *slot.borrow_mut() = Some(GuardState { window, args });
     });
@@ -235,22 +238,6 @@ fn guard_thread(
 
     let taken = SINGLE_INSTANCE.with(|slot| slot.borrow_mut().take());
     drop(taken);
-}
-
-fn message_loop() {
-    let mut message = MSG::default();
-    loop {
-        // SAFETY: `message` is a valid MSG; (None, 0, 0) retrieves all thread messages.
-        let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
-        if result.0 == 0 || result.0 == -1 {
-            break;
-        }
-        // SAFETY: standard translation/dispatch for the message just retrieved.
-        unsafe {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
 }
 
 #[repr(C)]
@@ -298,7 +285,7 @@ unsafe extern "system" fn window_proc(
         WM_CLOSE => {
             SINGLE_INSTANCE.with(|slot| {
                 if let Some(state) = slot.borrow_mut().as_mut() {
-                    state.window.window_created = false;
+                    state.window.mark_destroyed();
                 }
             });
             // SAFETY: `hwnd` belongs to this window procedure and stays valid
@@ -432,102 +419,8 @@ fn window_title(sanitized: &str) -> String {
     format!("{TITLE_PREFIX}{sanitized}")
 }
 
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn error_text(error: &windows::core::Error) -> String {
     error.to_string()
-}
-
-/// Hidden top-level `WS_POPUP` window that receives `WM_COPYDATA`.
-struct HiddenWindow {
-    hinstance: windows::Win32::Foundation::HINSTANCE,
-    class_name: Vec<u16>,
-    class_registered: bool,
-    hwnd: HWND,
-    window_created: bool,
-}
-
-impl HiddenWindow {
-    fn create(class: &str, title: &str, proc: WNDPROC) -> Result<Self, String> {
-        // SAFETY: a null module name requests the current process module.
-        let module =
-            unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(PCWSTR::null()) }
-                .map_err(|error| format!("GetModuleHandleW: {error}"))?;
-        let hinstance = windows::Win32::Foundation::HINSTANCE(module.0);
-
-        let class_name = wide(class);
-        // SAFETY: WNDCLASSW is plain data; zeroed is the documented "not set" state.
-        let wndclass = WNDCLASSW {
-            lpfnWndProc: proc,
-            hInstance: hinstance,
-            lpszClassName: PCWSTR(class_name.as_ptr()),
-            ..unsafe { std::mem::zeroed() }
-        };
-        // SAFETY: `class_name` is NUL-terminated and stays alive in `Self`.
-        let atom = unsafe { RegisterClassW(&wndclass) };
-        if atom == 0 {
-            return Err(format!(
-                "RegisterClassW: {}",
-                windows::core::Error::from_thread()
-            ));
-        }
-        let mut window = Self {
-            hinstance,
-            class_name,
-            class_registered: true,
-            hwnd: HWND::default(),
-            window_created: false,
-        };
-
-        let title = wide(title);
-        // SAFETY: class/title are NUL-terminated; parent None keeps this a
-        // hidden top-level WS_POPUP window.
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                PCWSTR(window.class_name.as_ptr()),
-                PCWSTR(title.as_ptr()),
-                WS_POPUP,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                Some(hinstance),
-                None,
-            )
-        }
-        .map_err(|error| format!("CreateWindowExW: {error}"))?;
-        window.hwnd = hwnd;
-        window.window_created = true;
-
-        // UIPI: allow WM_COPYDATA from a lower-integrity second instance.
-        // SAFETY: the window is live; a null CHANGEFILTERSTRUCT is optional.
-        let _ = unsafe { ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None) };
-        Ok(window)
-    }
-}
-
-impl Drop for HiddenWindow {
-    fn drop(&mut self) {
-        if self.window_created {
-            self.window_created = false;
-            // SAFETY: the window belongs to this thread and is not used after Drop.
-            unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            }
-        }
-        if self.class_registered {
-            self.class_registered = false;
-            // SAFETY: no windows of this class remain on this thread.
-            unsafe {
-                let _ = UnregisterClassW(PCWSTR(self.class_name.as_ptr()), Some(self.hinstance));
-            }
-        }
-    }
 }
 
 #[cfg(test)]

@@ -295,6 +295,34 @@ pub fn read_all() -> Vec<GattDevice> {
         .collect()
 }
 
+/// 诊断用：只读取后台 GATT 轮询缓存中的目标 MAC 结果（系统通道不伪造帧）。
+pub fn diagnose_target(addr: &str) -> crate::diag::TargetProbe {
+    use crate::diag::TargetProbe;
+    let want: String = addr
+        .chars()
+        .filter(|ch| ch.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if want.is_empty() {
+        return TargetProbe::offline("配置缺少蓝牙地址（bt_addr）");
+    }
+    if let Some(device) = read_all()
+        .into_iter()
+        .find(|device| device.addr.eq_ignore_ascii_case(&want))
+    {
+        return TargetProbe::present(
+            Ok(Some((device.level, false))),
+            format!(
+                "GATT 后台轮询缓存（15 s）命中：电量 {}%（{}）；直读 ReadValue，无原始收发帧记录",
+                device.level, device.label
+            ),
+        );
+    }
+    TargetProbe::offline(
+        "GATT 后台轮询缓存未命中该 MAC（缓存 120 s 过期；可能设备离线/未连接/蓝牙栈尚未刷新）",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

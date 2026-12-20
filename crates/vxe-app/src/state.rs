@@ -29,14 +29,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Entity};
 use serde_json::{Map, Value, json};
 use vxe_core::alert_queue::{ALERT_DISPLAY_MS, AlertQueue};
-use vxe_core::battery::DeviceStatus;
-use vxe_core::config::{Store, StoreError, UiTheme, hardware_key_of};
+use vxe_core::battery::{DeviceSpec, DeviceStatus};
+use vxe_core::config::{Store, StoreError, hardware_key_of};
 use vxe_core::events::ThemeId;
 use vxe_core::refresh_policy::{AlertPayload, LowNotifyState};
 use vxe_core::surface::SurfaceId;
@@ -44,6 +46,71 @@ use vxe_core::tray_icon::IconStyle;
 use vxe_win::passive::Hub;
 
 use crate::services::alerts::{self, AlertMode, AlertTick};
+use crate::services::diagnose::{
+    self, DiagMarks, DiagMode, DiagRequest, DiagResult, DiagStage, DiagTargetView, ProgressEvent,
+    StageStatus,
+};
+
+pub struct DiagPopover {
+    pub device_id: String,
+    pub target: DiagTargetView,
+    /// 点击位置（逻辑窗口像素，相对主窗左上角）。
+    pub anchor: (f32, f32),
+}
+
+pub struct DiagSession {
+    pub target: DiagTargetView,
+    pub mode: DiagMode,
+    pub limit_ms: u64,
+    pub started: Instant,
+    rx: Receiver<ProgressEvent>,
+    rx_open: bool,
+    cancel: Arc<AtomicBool>,
+    marks: Arc<Mutex<DiagMarks>>,
+    pub online: Option<bool>,
+    pub observed_frames: u32,
+    pub stages: Vec<DiagStage>,
+    /// Test-window stage record scroll (logical px).
+    pub stage_scroll: vxe_ui::primitives::ScrollViewState,
+    /// Auto-follow the newest stage until the user scrolls the record.
+    pub stage_follow: bool,
+    pub mark_count: u32,
+    pub cancelling: bool,
+    pub finished: Option<DiagResult>,
+}
+
+impl DiagSession {
+    pub fn running(&self) -> bool {
+        self.finished.is_none() && self.rx_open
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        self.finished
+            .as_ref()
+            .map_or(self.started.elapsed().as_millis() as u64, |result| {
+                result.elapsed_ms
+            })
+    }
+
+    fn upsert_stage(&mut self, stage: DiagStage) {
+        if let Some(existing) = self.stages.iter_mut().find(|item| item.id == stage.id) {
+            *existing = stage;
+        } else {
+            self.stages.push(stage);
+            if self.stages.len() > 240 {
+                let drop_count = self.stages.len() - 240;
+                self.stages.drain(..drop_count);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct DiagState {
+    pub popover: Option<DiagPopover>,
+    pub actual_model: String,
+    pub session: Option<DiagSession>,
+}
 
 /// Main-window pages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -182,11 +249,80 @@ struct SavedBackground {
     source: Option<Arc<image::RgbaImage>>,
 }
 
+/// Cap the requested main-window scale so `832×576 × scale` fits the available
+/// logical work area. Keeps the saved setting untouched and only shrinks the
+/// effective scale when the screen cannot hold it.
+pub(crate) fn fit_ui_scale_to_work_area(requested: f32, avail_w: f32, avail_h: f32) -> f32 {
+    let (base_w, base_h) = vxe_ui::metrics::main_outer_size(1.0);
+    let fit = (avail_w / base_w)
+        .min(avail_h / base_h)
+        .clamp(0.5, 2.0);
+    requested.clamp(0.5, 2.0).min(fit)
+}
+
+pub(crate) fn main_physical_size(effective: f32, dpi: f32) -> (u32, u32) {
+    let (base_w, base_h) = vxe_ui::metrics::main_outer_size(1.0);
+    let factor = f64::from(effective) * f64::from(dpi);
+    (
+        (f64::from(base_w) * factor).round().max(1.0) as u32,
+        (f64::from(base_h) * factor).round().max(1.0) as u32,
+    )
+}
+
+/// Effective scale plus the physical window size the main panel will occupy.
+pub fn effective_main_ui_size(requested: f32) -> (f32, u32, u32) {
+    let (screen_w, screen_h) = vxe_win::winutil::primary_screen_size();
+    let work = vxe_win::winutil::monitor_and_work_area_for_point(screen_w / 2, screen_h / 2)
+        .map(|(_, work)| work)
+        .unwrap_or(vxe_win::winutil::Rect {
+            left: 0,
+            top: 0,
+            right: screen_w,
+            bottom: screen_h,
+        });
+    let (cx, cy) = (work.left + work.width() / 2, work.top + work.height() / 2);
+    let dpi = vxe_win::winutil::scale_for_point(cx, cy).max(0.1);
+    let avail_w = (work.width().saturating_sub(2)).max(1) as f64 / f64::from(dpi);
+    let avail_h = (work.height().saturating_sub(2)).max(1) as f64 / f64::from(dpi);
+    let effective = fit_ui_scale_to_work_area(requested, avail_w as f32, avail_h as f32);
+    let (width, height) = main_physical_size(effective, dpi);
+    (effective, width, height)
+}
+
+pub fn effective_main_ui_scale(requested: f32) -> f32 {
+    effective_main_ui_size(requested).0
+}
+
+#[cfg(test)]
+mod effective_scale_tests {
+    use super::{fit_ui_scale_to_work_area, main_physical_size};
+
+    #[test]
+    fn work_area_caps_main_scale_without_touching_values_that_fit() {
+        // 1920×1080 at 200%: work area ≈ 960×500 logical → height limit ≈ 0.866.
+        let fit = fit_ui_scale_to_work_area(2.0, 959.0, 499.0);
+        assert!((fit - 499.0 / 576.0).abs() < 1e-4, "{fit}");
+        assert_eq!(fit_ui_scale_to_work_area(0.75, 959.0, 499.0), 0.75);
+        assert_eq!(main_physical_size(fit, 2.0), (1442, 998));
+        // 2560×1440 at 200%: enough room for 1.15×, still caps 2×.
+        let big = fit_ui_scale_to_work_area(2.0, 1278.0, 718.0);
+        assert!((big - 718.0 / 576.0).abs() < 1e-4, "{big}");
+        assert_eq!(fit_ui_scale_to_work_area(1.15, 1278.0, 718.0), 1.15);
+    }
+}
+
+/// How long a shown capsule may take to paint its first frame; past that the
+/// show is rolled back instead of blocking the alert queue.
+pub const ALERT_FIRST_FRAME_WAIT_MS: u64 = 15_000;
+
 pub struct AppState {
     /// Loaded configuration (writes go through [`Store::set`]).
     pub store: Store,
     /// Normalized device list (`store.devices()` snapshot).
     pub devices: Vec<Value>,
+    /// Bumped whenever `devices` gains/loses a row; an in-flight refresh
+    /// snapshot carries the value it started with.
+    pub(crate) devices_revision: u64,
     /// Pseudo status vector derived from `devices` + `last_levels`.
     pub statuses: Vec<DeviceStatus>,
     /// Effective UI theme.
@@ -203,8 +339,6 @@ pub struct AppState {
     pub motion_freeze: Option<f32>,
     /// Active main-window page.
     pub page: MainPage,
-    /// Photo-card columns (2 or 3, clamped).
-    pub photo_cols: u8,
     /// Sidebar collapsed to the 60 px icon rail.
     pub sidebar_collapsed: bool,
     /// A refresh is in flight (drives the header spinner).
@@ -215,8 +349,8 @@ pub struct AppState {
     pub autostart_error: Option<String>,
     /// Start of the last refresh (the header glyph plays once from 0).
     pub refresh_started: Option<Instant>,
-    /// QA capture hook: freeze the refresh veil at this sweep progress.
-    pub veil_freeze: Option<f32>,
+    /// When the last refresh finished (data applied or worker vanished).
+    pub refresh_finished: Option<Instant>,
     /// QA capture hook: pin the page transition at this elapsed time (ms).
     pub page_freeze: Option<f32>,
     /// QA capture hook: pin the sidebar collapse width at this progress (0..1).
@@ -233,6 +367,9 @@ pub struct AppState {
     pub alert_showing: bool,
     /// Timeline origin of the showing capsule.
     pub alert_started: Option<Instant>,
+    /// When the `Show` tick was issued; the timeline waits for the capsule's
+    /// first painted frame and rolls back after [`ALERT_FIRST_FRAME_WAIT_MS`].
+    alert_wait_started: Option<Instant>,
     /// Interactive positioning mode (arrow keys move the capsule; the 5850 ms
     /// auto-hide is suspended until Enter/Esc).
     pub alert_position_mode: bool,
@@ -250,10 +387,12 @@ pub struct AppState {
     pending_blink: Option<(u32, IconStyle)>,
     /// Process-wide passive listener hub (read-cached Input Report devices).
     passive: Arc<Hub>,
-    /// Result channel of the in-flight refresh worker.
-    refresh_rx: Option<Receiver<Vec<DeviceStatus>>>,
+    /// Result channel of the in-flight refresh worker: `(devices_revision, statuses)`.
+    refresh_rx: Option<Receiver<(u64, Vec<DeviceStatus>)>>,
     action_tx: Sender<AppAction>,
     action_rx: Receiver<AppAction>,
+    /// Device diagnostics: per-card mode popover, active test session and log result.
+    pub diag: DiagState,
 }
 
 impl AppState {
@@ -272,9 +411,9 @@ impl AppState {
         self.settings_reset_revision = self.settings_reset_revision.wrapping_add(1);
         self.theme = ThemeId::Light;
         self.theme_recheck = true;
-        self.photo_cols = self.store.photo_cols();
         self.sidebar_collapsed = true;
         self.hotkey_rebind_error = None;
+        self.low_notify.clear();
         self.release_saved_background();
         self.background_preview = None;
         self.background_revision = self.background_revision.wrapping_add(1);
@@ -455,11 +594,7 @@ impl AppState {
         let devices = store.devices().to_vec();
         let last_levels = last_levels(&store);
         let statuses = crate::services::refresh::pseudo_statuses(&devices, &last_levels);
-        let theme = match store.ui_theme() {
-            UiTheme::Light => ThemeId::Light,
-            UiTheme::Dark => ThemeId::Dark,
-        };
-        let photo_cols = store.photo_cols();
+        let theme = store.ui_theme();
         let sidebar_collapsed = store
             .get("sidebar_collapsed")
             .and_then(Value::as_bool)
@@ -470,6 +605,7 @@ impl AppState {
         Self {
             store,
             devices,
+            devices_revision: 0,
             statuses,
             theme,
             window_motion: HashMap::new(),
@@ -478,13 +614,12 @@ impl AppState {
             theme_recheck: false,
             motion_freeze: None,
             page: MainPage::Summary,
-            photo_cols,
             sidebar_collapsed,
             refreshing: false,
             hotkey_rebind_error: None,
             autostart_error: None,
             refresh_started: None,
-            veil_freeze: None,
+            refresh_finished: None,
             page_freeze: None,
             sidebar_freeze: None,
             last_refresh: None,
@@ -493,6 +628,7 @@ impl AppState {
             current_alert: None,
             alert_showing: false,
             alert_started: None,
+            alert_wait_started: None,
             alert_position_mode: false,
             scale_preview: None,
             inspector_target: None,
@@ -508,12 +644,280 @@ impl AppState {
             refresh_rx: None,
             action_tx,
             action_rx,
+            diag: DiagState::default(),
         }
     }
 
-    /// Main-window user scale (`ui_scale`, clamped by the store getter).
+    // ---------- Device diagnostics (read-only, one test at a time) ----------
+
+    pub fn open_diag_popover(&mut self, device_id: &str, anchor: (f32, f32)) -> bool {
+        if self.diag.session.is_some() {
+            return false;
+        }
+        let Some(device) = self
+            .devices
+            .iter()
+            .find(|value| value.get("id").and_then(Value::as_str) == Some(device_id))
+        else {
+            return false;
+        };
+        let spec = DeviceSpec::from_json(device);
+        let label = self
+            .statuses
+            .iter()
+            .find(|status| status.id == device_id)
+            .map(|status| status.label.clone())
+            .filter(|label| !label.trim().is_empty())
+            .unwrap_or_else(|| spec.label.clone());
+        self.diag.popover = Some(DiagPopover {
+            device_id: device_id.to_string(),
+            target: diagnose::describe_target(&spec, &label),
+            anchor,
+        });
+        self.diag.actual_model.clear();
+        true
+    }
+
+    pub fn close_diag_popover(&mut self) -> bool {
+        self.diag.popover.take().is_some()
+    }
+
+    pub fn set_diag_actual_model(&mut self, text: &str) -> bool {
+        if self.diag.popover.is_none() {
+            return false;
+        }
+        if self.diag.actual_model == text {
+            return false;
+        }
+        self.diag.actual_model = text.to_string();
+        true
+    }
+
+    pub fn start_diag(&mut self, mode: DiagMode) -> bool {
+        if self.diag.session.is_some() {
+            return false;
+        }
+        let Some(popover) = self.diag.popover.take() else {
+            return false;
+        };
+        let Some(device) = self
+            .devices
+            .iter()
+            .find(|value| value.get("id").and_then(Value::as_str) == Some(popover.device_id.as_str()))
+            .cloned()
+        else {
+            return false;
+        };
+        let spec = DeviceSpec::from_json(&device);
+        let label = popover.target.name.clone();
+        let started = Instant::now();
+        let limit_ms = mode.limit_ms();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let marks = Arc::new(Mutex::new(DiagMarks::default()));
+        let (tx, rx) = mpsc::channel();
+        let request = DiagRequest {
+            spec,
+            label: label.clone(),
+            mode,
+            actual_model: self.diag.actual_model.trim().to_string(),
+            log_dir: vxe_core::config::program_dir(),
+            cancel: Arc::clone(&cancel),
+            marks: Arc::clone(&marks),
+            tx,
+        };
+        let target = popover.target.clone();
+        let spawned = std::thread::Builder::new()
+            .name("vxe-diag".to_owned())
+            .spawn(move || {
+                diagnose::run(request);
+            });
+        let spawn_error = spawned.err().map(|error| format!("诊断线程不可用：{error}"));
+        let mut session = DiagSession {
+            target,
+            mode,
+            limit_ms,
+            started,
+            rx,
+            rx_open: spawn_error.is_none(),
+            cancel,
+            marks,
+            online: None,
+            observed_frames: 0,
+            stages: Vec::new(),
+            stage_scroll: vxe_ui::primitives::ScrollViewState::default(),
+            stage_follow: true,
+            mark_count: 0,
+            cancelling: false,
+            finished: None,
+        };
+        if let Some(error) = spawn_error {
+            session.finished = Some(DiagResult {
+                mode,
+                cancelled: false,
+                elapsed_ms: 0,
+                limit_ms,
+                log_path: None,
+                log_size: 0,
+                truncated: false,
+                error: Some(error.clone()),
+                summary: "未执行读取（诊断线程不可用）".to_string(),
+            });
+            session.stages.push(DiagStage {
+                id: "conclude".to_string(),
+                status: StageStatus::Fail,
+                title: "诊断线程不可用".to_string(),
+                detail: error,
+            });
+        }
+        self.diag.session = Some(session);
+        true
+    }
+
+    pub fn cancel_diag(&mut self) -> bool {
+        let Some(session) = self.diag.session.as_mut() else {
+            return false;
+        };
+        if !session.running() {
+            return false;
+        }
+        session.cancel.store(true, Ordering::Relaxed);
+        session.cancelling = true;
+        session.upsert_stage(DiagStage {
+            id: "cancelling".to_string(),
+            status: StageStatus::Wait,
+            title: "正在取消测试…".to_string(),
+            detail: "立即停止当前读取/等待，并保留已产生的部分日志".to_string(),
+        });
+        true
+    }
+
+    pub fn mark_diag_action(&mut self) -> bool {
+        let Some(session) = self.diag.session.as_mut() else {
+            return false;
+        };
+        if !session.running() || session.mode != DiagMode::Full {
+            return false;
+        }
+        let elapsed_ms = session.started.elapsed().as_millis() as u64;
+        if let Ok(mut marks) = session.marks.lock() {
+            marks.entries.push(elapsed_ms);
+        }
+        session.mark_count += 1;
+        let count = session.mark_count;
+        session.upsert_stage(DiagStage {
+            id: format!("mark-{count}"),
+            status: StageStatus::Info,
+            title: format!("用户操作标记 #{count}：已操作设备"),
+            detail: format!("已写入时间线 · 已用 {:.1} 秒", elapsed_ms as f64 / 1000.0),
+        });
+        true
+    }
+
+    pub fn close_diag_session(&mut self) -> bool {
+        let can_close = self
+            .diag
+            .session
+            .as_ref()
+            .is_none_or(|session| session.finished.is_some());
+        if can_close {
+            self.diag.session.take();
+        }
+        can_close
+    }
+
+    /// Poll background diagnostic progress (non-blocking; called every 50 ms).
+    /// Returns `true` when the caller should repaint.
+    pub fn poll_diag(&mut self, _now: Instant) -> bool {
+        let Some(session) = self.diag.session.as_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        if session.rx_open {
+            loop {
+                match session.rx.try_recv() {
+                    Ok(ProgressEvent::Online(online)) => {
+                        session.online = Some(online);
+                        changed = true;
+                    }
+                    Ok(ProgressEvent::ObservedFrames(frames)) => {
+                        let frames = frames.max(session.observed_frames);
+                        if frames != session.observed_frames {
+                            session.observed_frames = frames;
+                            changed = true;
+                        }
+                    }
+                    Ok(ProgressEvent::Stage(stage)) => {
+                        session.upsert_stage(stage);
+                        changed = true;
+                    }
+                    Ok(ProgressEvent::Finished(result)) => {
+                        session.rx_open = false;
+                        session.cancelling = false;
+                        session.stages.retain(|stage| stage.id != "cancelling");
+                        session.finished = Some(result);
+                        session.stage_follow = true;
+                        session.stage_scroll.offset = 0.0;
+                        changed = true;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        session.rx_open = false;
+                        if session.finished.is_none() {
+                            let error = "诊断线程异常中断（未收到完成事件）".to_string();
+                            session.finished = Some(DiagResult {
+                                mode: session.mode,
+                                cancelled: session.cancel.load(Ordering::Relaxed),
+                                elapsed_ms: session.started.elapsed().as_millis() as u64,
+                                limit_ms: session.limit_ms,
+                                log_path: None,
+                                log_size: 0,
+                                truncated: false,
+                                error: Some(error.clone()),
+                                summary: "未生成有效诊断结果".to_string(),
+                            });
+                            session.upsert_stage(DiagStage {
+                                id: "conclude".to_string(),
+                                status: StageStatus::Fail,
+                                title: "诊断线程异常中断".to_string(),
+                                detail: error,
+                            });
+                            changed = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        let running = session.running();
+        changed || running
+    }
+
+    /// Main-window effective scale: the configured `ui_scale` capped by the
+    /// current work area so the window and its layout always fit on screen.
     pub fn ui_scale(&self) -> f32 {
+        effective_main_ui_scale(self.store.ui_scale() as f32)
+    }
+
+    /// Saved `ui_scale` as entered by the user (settings UI shows this value).
+    pub fn configured_ui_scale(&self) -> f32 {
         self.store.ui_scale() as f32
+    }
+
+    /// Whether the main window has a user-dragged size in `window_sizes.main`.
+    pub fn custom_main_size(&self) -> bool {
+        self.store.window_size("main").is_some()
+    }
+
+    /// Persist (or clear) one resizable surface's logical client size.
+    /// Returns `true` when `window_sizes` actually changed.
+    pub fn set_window_size(&mut self, key: &str, size: Option<(f64, f64)>) -> bool {
+        match self.store.set_window_size(key, size) {
+            Ok(changed) => changed,
+            Err(error) => {
+                eprintln!("[state] persist window_sizes.{key} failed: {error}");
+                false
+            }
+        }
     }
 
     /// Switch page. Returns `true` when the page actually changed.
@@ -574,7 +978,9 @@ impl AppState {
             let _ = cx
                 .background_executor()
                 .spawn(async move {
-                    if let Err(error) = Store::write_snapshot(&snapshot.0, &snapshot.1) {
+                    // A newer store change bumps the revision and drops this
+                    // snapshot so an older theme write can't clobber it.
+                    if let Err(error) = snapshot.write_if_current() {
                         eprintln!("[state] deferred theme persist failed: {error}");
                     }
                 })
@@ -629,19 +1035,6 @@ impl AppState {
         self.theme = want;
         if let Err(error) = self.store.set("ui_theme", json!(want.as_str())) {
             eprintln!("[state] persist ui_theme failed: {error}");
-        }
-        true
-    }
-
-    /// Set the photo-card column count (clamped to 2..=3) and persist it.
-    pub fn set_photo_cols(&mut self, cols: u8) -> bool {
-        let next = cols.clamp(2, 3);
-        if next == self.photo_cols {
-            return false;
-        }
-        self.photo_cols = next;
-        if let Err(error) = self.store.set("photo_cols", Value::from(next)) {
-            eprintln!("[state] persist photo_cols failed: {error}");
         }
         true
     }
@@ -772,18 +1165,42 @@ impl AppState {
     }
 
     fn decode_saved_background(&self) -> Option<Arc<image::RgbaImage>> {
+        Self::decode_saved_background_file(self.background_rotation())
+    }
+
+    /// 读 `background.dat` 并按存储角度旋转；可在后台线程调用（不碰 UI 状态）。
+    pub(crate) fn decode_saved_background_file(rotation: i32) -> Option<Arc<image::RgbaImage>> {
         let source = crate::services::images::read_background_preview()?;
-        let rotation = self
-            .store
-            .get("bg_rot")
-            .and_then(Value::as_f64)
-            .unwrap_or_default() as i32;
         Some(Arc::new(match rotation.rem_euclid(360) {
             90 => image::imageops::rotate90(&source),
             180 => image::imageops::rotate180(&source),
             270 => image::imageops::rotate270(&source),
             _ => source,
         }))
+    }
+
+    pub(crate) fn background_rotation(&self) -> i32 {
+        self.store
+            .get("bg_rot")
+            .and_then(Value::as_f64)
+            .unwrap_or_default() as i32
+    }
+
+    pub(crate) fn has_saved_background(&self) -> bool {
+        crate::services::images::background_exists()
+    }
+
+    /// 已缓存的解码结果：外层 `None` = 还没读过；`Some(None)` = 读过但没有。
+    pub(crate) fn cached_saved_background(&self) -> Option<Option<Arc<image::RgbaImage>>> {
+        self.saved_background_cache
+            .borrow()
+            .as_ref()
+            .map(|saved| saved.source.clone())
+    }
+
+    /// 后台解码完成后写回缓存（由前景线程调用）。
+    pub(crate) fn adopt_saved_background(&self, source: Option<Arc<image::RgbaImage>>) {
+        *self.saved_background_cache.borrow_mut() = Some(SavedBackground { source });
     }
 
     pub fn background_layer<'a>(
@@ -881,6 +1298,7 @@ impl AppState {
     /// Re-derive the visible device / pseudo-status snapshots after a config write.
     fn reload_devices(&mut self) {
         self.card_revision = self.card_revision.wrapping_add(1);
+        self.devices_revision = self.devices_revision.wrapping_add(1);
         self.devices = self.store.devices().to_vec();
         let levels = last_levels(&self.store);
         self.statuses = crate::services::refresh::pseudo_statuses(&self.devices, &levels);
@@ -889,15 +1307,16 @@ impl AppState {
     /// Start a real device refresh on a worker thread.
     ///
     /// The worker clones the configured device JSON and shares the passive
-    /// listener hub, then sends one `Vec<DeviceStatus>` through an `mpsc`
-    /// channel. [`AppState::poll_refresh`] picks it up without blocking; a
-    /// second call while a refresh is still in flight is ignored. Returns
-    /// `true` when a new worker was spawned.
+    /// listener hub, then sends `(devices_revision, Vec<DeviceStatus>)` through
+    /// an `mpsc` channel. [`AppState::poll_refresh`] picks it up without
+    /// blocking; a second call while a refresh is still in flight is ignored.
+    /// Returns `true` when a new worker was spawned.
     pub fn begin_refresh(&mut self) -> bool {
         if self.refresh_rx.is_some() {
             return false;
         }
         let devices = self.devices.clone();
+        let revision = self.devices_revision;
         let hub = Arc::clone(&self.passive);
         let (sender, receiver) = mpsc::channel();
         let spawned = std::thread::Builder::new()
@@ -906,13 +1325,14 @@ impl AppState {
                 let (statuses, _errors) =
                     crate::services::refresh::read_devices(&devices, Some(&hub));
                 // A dropped receiver means the app quit; ignore the send error.
-                let _ = sender.send(statuses);
+                let _ = sender.send((revision, statuses));
             });
         match spawned {
             Ok(_worker) => {
                 self.refresh_rx = Some(receiver);
                 self.refreshing = true;
                 self.refresh_started = Some(Instant::now());
+                self.refresh_finished = None;
                 true
             }
             Err(error) => {
@@ -921,6 +1341,18 @@ impl AppState {
                 false
             }
         }
+    }
+
+    /// Global refresh animation clock: `(refreshing, age_ms, finish_age_ms)`.
+    pub fn refresh_clock(&self, now: Instant) -> (bool, Option<f64>, Option<f64>) {
+        let Some(start) = self.refresh_started else {
+            return (self.refreshing, None, None);
+        };
+        let age_ms = now.saturating_duration_since(start).as_secs_f64() * 1000.0;
+        let finish_age_ms = self
+            .refresh_finished
+            .map(|finish| finish.saturating_duration_since(start).as_secs_f64() * 1000.0);
+        (self.refreshing, Some(age_ms), finish_age_ms)
     }
 
     /// Non-blocking poll of the refresh worker.
@@ -932,9 +1364,9 @@ impl AppState {
             return false;
         };
         match receiver.try_recv() {
-            Ok(statuses) => {
+            Ok((revision, statuses)) => {
                 self.refresh_rx = None;
-                self.apply_refresh(statuses);
+                self.apply_refresh_with_revision(statuses, revision);
                 true
             }
             Err(TryRecvError::Empty) => false,
@@ -943,6 +1375,7 @@ impl AppState {
                 // to catch that, so this is only a last-resort spinner reset.
                 self.refresh_rx = None;
                 self.refreshing = false;
+                self.refresh_finished = Some(Instant::now());
                 true
             }
         }
@@ -953,19 +1386,36 @@ impl AppState {
     /// the rest fall back to the cache) and stamp `last_refresh`.
     ///
     /// Also used by tests to inject a snapshot without a worker thread.
-    pub fn apply_refresh(&mut self, mut statuses: Vec<DeviceStatus>) -> bool {
+    pub fn apply_refresh(&mut self, statuses: Vec<DeviceStatus>) -> bool {
+        let revision = self.devices_revision;
+        self.apply_refresh_with_revision(statuses, revision)
+    }
+
+    fn apply_refresh_with_revision(
+        &mut self,
+        mut statuses: Vec<DeviceStatus>,
+        revision: u64,
+    ) -> bool {
+        // Devices added or removed while the worker ran: the snapshot is stale.
+        let stale = revision != self.devices_revision;
         let mut levels = last_levels(&self.store);
+        reconcile_statuses(&self.devices, &mut statuses, &levels);
         if crate::services::refresh::merge_last_levels(&self.devices, &mut statuses, &mut levels) {
             // `Store::set` writes `config.json` atomically, so no extra save.
             if let Err(error) = self.store.set("last_levels", Value::Object(levels)) {
                 eprintln!("[state] persist last_levels failed: {error}");
             }
         }
-        sync_device_appearance(&self.devices, &mut statuses);
         self.statuses = statuses;
         self.refreshing = false;
+        self.refresh_finished = Some(Instant::now());
         self.last_refresh = Some(now_stamp());
         self.process_alerts_after_refresh();
+        if stale {
+            // Re-read the edited device list right away instead of waiting for
+            // the next periodic refresh.
+            self.begin_refresh();
+        }
         true
     }
 
@@ -1024,25 +1474,63 @@ impl AppState {
             return ticks;
         }
         if self.alert_showing {
-            let due = self.alert_started.is_none_or(|started| {
-                now.saturating_duration_since(started) >= Duration::from_millis(ALERT_DISPLAY_MS)
-            });
+            let Some(started) = self.alert_started else {
+                // The 5850 ms timer only starts once the capsule's first frame
+                // is painted (`mark_alert_visible`); a show that never paints
+                // rolls back instead of blocking the queue.
+                if self.alert_wait_started.is_none_or(|since| {
+                    now.saturating_duration_since(since)
+                        >= Duration::from_millis(ALERT_FIRST_FRAME_WAIT_MS)
+                }) {
+                    self.rollback_alert_show();
+                }
+                return ticks;
+            };
+            let due =
+                now.saturating_duration_since(started) >= Duration::from_millis(ALERT_DISPLAY_MS);
             if !due {
                 return ticks;
             }
             ticks.push(AlertTick::Hide);
             self.alert_showing = false;
             self.current_alert = None;
+            self.alert_started = None;
+            self.alert_wait_started = None;
         } else if self.alerts.is_empty() {
             return ticks;
         }
         if let Some((payload, tick)) = alerts::next_tick(&mut self.alerts) {
             self.current_alert = Some(payload);
             self.alert_showing = true;
-            self.alert_started = Some(now);
+            self.alert_started = None;
+            self.alert_wait_started = Some(now);
             ticks.push(tick);
         }
         ticks
+    }
+
+    /// Start the 5850 ms timeline once the capsule's first frame is visible.
+    pub fn mark_alert_visible(&mut self, now: Instant) -> bool {
+        if self.alert_showing && self.alert_started.is_none() {
+            self.alert_started = Some(now);
+            self.alert_wait_started = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Undo a `Show` whose window never became visible so a phantom capsule
+    /// doesn't hold the alert queue for its full timeline.
+    pub fn rollback_alert_show(&mut self) -> bool {
+        if !self.alert_showing {
+            return false;
+        }
+        self.alert_showing = false;
+        self.current_alert = None;
+        self.alert_started = None;
+        self.alert_wait_started = None;
+        true
     }
 
     pub fn send_action(&self, action: AppAction) {
@@ -1066,6 +1554,44 @@ fn sync_device_appearance(devices: &[Value], statuses: &mut [DeviceStatus]) {
             status.icon = spec.icon;
         }
     }
+}
+
+/// Rebuild a worker snapshot in `devices` order: device fields come from the
+/// current config, devices the snapshot doesn't know get a pseudo row, and rows
+/// for devices deleted meanwhile are dropped.
+fn reconcile_statuses(
+    devices: &[Value],
+    statuses: &mut Vec<DeviceStatus>,
+    levels: &Map<String, Value>,
+) {
+    let mut by_id: HashMap<String, DeviceStatus> =
+        statuses.drain(..).map(|status| (status.id.clone(), status)).collect();
+    let mut next = Vec::with_capacity(devices.len());
+    for device in devices {
+        let spec = DeviceSpec::from_json(device);
+        if spec.id.is_empty() {
+            continue;
+        }
+        if let Some(mut status) = by_id.remove(&spec.id) {
+            if !spec.label.is_empty() {
+                status.label = spec.label.clone();
+            }
+            status.vid = spec.vid.clone();
+            status.pid = spec.pid.clone();
+            status.link = spec.link.clone();
+            status.profile = spec.profile.clone();
+            status.color = spec.color.clone();
+            status.colors = spec.colors.clone();
+            status.icon = spec.icon.clone();
+            next.push(status);
+        } else {
+            next.extend(crate::services::refresh::pseudo_statuses(
+                std::slice::from_ref(device),
+                levels,
+            ));
+        }
+    }
+    *statuses = next;
 }
 
 /// Cached levels map (`last_levels` in `config.json`).
@@ -1286,16 +1812,13 @@ mod tests {
         app.store
             .set("refresh_seconds", serde_json::json!(30))
             .unwrap();
-        app.set_photo_cols(2);
         app.toggle_sidebar();
         let sender = app.action_tx.clone();
         app.reset_settings().unwrap();
         assert!(app.sidebar_collapsed);
-        assert_eq!(app.photo_cols, 3);
         sender.send(AppAction::OpenConfigDir).unwrap();
         assert_eq!(app.poll_action(), Some(AppAction::OpenConfigDir));
         let saved = Store::load_at(path);
-        assert_eq!(saved.get("photo_cols"), Some(&json!(3)));
         assert_eq!(saved.refresh_seconds(), 120);
         assert_eq!(saved.devices()[0]["id"], "mouse");
     }
@@ -1439,7 +1962,6 @@ mod tests {
         let path = temp_config("defaults");
         let state = state_at(&path);
         assert_eq!(state.page, MainPage::Summary);
-        assert_eq!(state.photo_cols, 3);
         assert!(state.sidebar_collapsed);
         assert_eq!(state.theme, ThemeId::Light, "ui_theme defaults to light");
         assert!(state.devices.is_empty());
@@ -1456,7 +1978,6 @@ mod tests {
             &path,
             serde_json::to_string_pretty(&json!({
                 "ui_theme": "dark",
-                "photo_cols": 3,
                 "sidebar_collapsed": true,
                 "last_levels": {"a": 66},
                 "devices": [
@@ -1469,7 +1990,6 @@ mod tests {
         .unwrap();
         let state = state_at(&path);
         assert_eq!(state.theme, ThemeId::Dark);
-        assert_eq!(state.photo_cols, 3);
         assert!(state.sidebar_collapsed);
         assert_eq!(state.devices.len(), 2);
         assert_eq!(state.statuses.len(), 2);
@@ -1486,31 +2006,12 @@ mod tests {
     }
 
     #[test]
-    fn invalid_photo_columns_fall_back_without_rewriting_config() {
-        let path = temp_config("invalid-photo-cols");
-        for invalid in [json!(null), json!("3"), json!(3.5)] {
-            let saved = json!({"photo_cols": invalid});
-            std::fs::write(&path, saved.to_string()).unwrap();
-            assert_eq!(state_at(&path).photo_cols, 3, "saved config: {saved}");
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), saved.to_string());
-        }
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn page_columns_and_sidebar_mutators() {
+    fn page_and_sidebar_mutators() {
         let path = temp_config("mutators");
         let mut state = state_at(&path);
 
         assert!(state.set_page(MainPage::Devices));
         assert!(!state.set_page(MainPage::Devices));
-
-        assert!(!state.set_photo_cols(4), "clamped to the current 3 columns");
-        assert!(state.set_photo_cols(1));
-        assert_eq!(state.photo_cols, 2, "clamped up to 2");
-        assert!(!state.set_photo_cols(2));
-        assert!(state.set_photo_cols(4));
-        assert_eq!(state.photo_cols, 3, "clamped down to 3");
 
         assert!(state.sidebar_collapsed);
         assert!(state.toggle_sidebar());
@@ -1518,10 +2019,9 @@ mod tests {
 
         // Default ui_theme is light; the first toggle persists dark.
         assert_eq!(state.toggle_theme(), ThemeId::Dark);
-        assert_eq!(state.store.ui_theme(), UiTheme::Dark);
+        assert_eq!(state.store.ui_theme(), ThemeId::Dark);
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["ui_theme"], "dark");
-        assert_eq!(saved["photo_cols"], 3);
         assert_eq!(saved["sidebar_collapsed"], false);
         assert!(!state_at(&path).sidebar_collapsed);
         assert_eq!(state.toggle_theme(), ThemeId::Light);
@@ -1591,7 +2091,10 @@ mod tests {
         assert!(!state.poll_refresh(), "empty channel keeps refreshing");
 
         sender
-            .send(vec![status("a", BatteryState::Ok, Some(55), None)])
+            .send((
+                state.devices_revision,
+                vec![status("a", BatteryState::Ok, Some(55), None)],
+            ))
             .unwrap();
         assert!(state.poll_refresh());
         assert!(!state.refreshing);
@@ -1602,7 +2105,7 @@ mod tests {
         assert!(!state.poll_refresh(), "receiver consumed");
 
         // A vanished worker resets the spinner without touching statuses.
-        let (sender, receiver) = mpsc::channel::<Vec<DeviceStatus>>();
+        let (sender, receiver) = mpsc::channel::<(u64, Vec<DeviceStatus>)>();
         state.refresh_rx = Some(receiver);
         state.refreshing = true;
         drop(sender);
@@ -1754,6 +2257,29 @@ mod tests {
     }
 
     #[test]
+    fn save_background_settings_releases_the_saved_cache_as_unread() {
+        let path = temp_config("bg-cache");
+        let mut app = state_at(&path);
+        let old = Arc::new(image::RgbaImage::new(2, 2));
+        app.adopt_saved_background(Some(old.clone()));
+        assert!(
+            app.cached_saved_background()
+                .is_some_and(|value| value.is_some())
+        );
+        app.background_preview = Some((
+            old,
+            vxe_ui::glass::BackgroundParams::custom(),
+        ));
+        let revision = app.background_revision;
+        app.save_background_settings(&[("bg_ratio", 1.0)]).unwrap();
+        // Cleared, not "confirmed absent": the next reader re-checks the file.
+        assert!(app.cached_saved_background().is_none());
+        assert!(app.background_preview.is_none());
+        assert_eq!(app.background_revision, revision.wrapping_add(1));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn test_popup_is_queued_without_replacing_real_alert_or_blinking() {
         let path = temp_config("test-popup");
         let mut state = state_at(&path);
@@ -1764,6 +2290,7 @@ mod tests {
         assert!(
             matches!(state.poll_alert_tick(t).as_slice(), [AlertTick::Show(p)] if p.battery == 10)
         );
+        assert!(state.mark_alert_visible(t));
         assert!(
             matches!(state.poll_alert_tick(t + Duration::from_millis(ALERT_DISPLAY_MS)).as_slice(),
             [AlertTick::Hide, AlertTick::ShowTest { payload, sound: Some(file) }]
@@ -1828,7 +2355,7 @@ mod tests {
         assert_eq!(ticks.len(), 1);
         match &ticks[0] {
             AlertTick::Show(payload) => {
-                assert_eq!(payload.device, "a");
+                assert_eq!(payload.device, "A 鼠标");
                 assert_eq!(payload.battery, 10);
                 assert_eq!(payload.color.as_deref(), Some("red"));
             }
@@ -1837,6 +2364,19 @@ mod tests {
         assert!(state.alert_showing);
         assert_eq!(state.current_alert.as_ref().map(|p| p.battery), Some(10));
         assert_eq!(state.alerts.len(), 0, "showing payload left the queue");
+        // The 5850 ms timer waits for the capsule's first painted frame.
+        assert!(
+            state.alert_started.is_none(),
+            "timer starts only after the first frame"
+        );
+        assert!(
+            state
+                .poll_alert_tick(t0 + Duration::from_millis(ALERT_DISPLAY_MS))
+                .is_empty(),
+            "no auto-hide before the first frame is visible"
+        );
+        assert!(state.mark_alert_visible(t0));
+        assert_eq!(state.alert_started, Some(t0));
 
         // Inside the 5850 ms timeline nothing else is emitted.
         assert!(
@@ -1887,29 +2427,109 @@ mod tests {
         let t0 = Instant::now();
         let first = state.poll_alert_tick(t0);
         assert_eq!(first.len(), 1);
-        assert!(matches!(&first[0], AlertTick::Show(p) if p.device == "a"));
+        assert!(matches!(&first[0], AlertTick::Show(p) if p.device == "A"));
         assert_eq!(state.alerts.len(), 1, "second payload still waiting");
+        assert!(state.mark_alert_visible(t0));
 
         // Display window ends: hide, then immediately show the next payload.
         let next = state.poll_alert_tick(t0 + Duration::from_millis(ALERT_DISPLAY_MS));
         assert_eq!(next.len(), 2);
         assert_eq!(next[0], AlertTick::Hide);
-        assert!(matches!(&next[1], AlertTick::Show(p) if p.device == "b" && p.battery == 15));
+        assert!(matches!(&next[1], AlertTick::Show(p) if p.device == "B" && p.battery == 15));
         assert_eq!(
             state.current_alert.as_ref().map(|p| p.device.as_str()),
-            Some("b")
+            Some("B")
         );
         assert!(state.alert_showing);
-        assert_eq!(
-            state.alert_started,
-            Some(t0 + Duration::from_millis(ALERT_DISPLAY_MS))
+        assert!(
+            state.alert_started.is_none(),
+            "the next payload waits for its own first frame"
         );
         assert!(state.alerts.is_empty());
 
-        let done = state.poll_alert_tick(t0 + Duration::from_millis(ALERT_DISPLAY_MS * 2));
+        let t1 = t0 + Duration::from_millis(ALERT_DISPLAY_MS);
+        assert!(state.mark_alert_visible(t1));
+        let done = state.poll_alert_tick(t1 + Duration::from_millis(ALERT_DISPLAY_MS));
         assert_eq!(done, vec![AlertTick::Hide]);
         assert!(!state.alert_showing);
         assert!(state.current_alert.is_none());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn alert_timer_waits_for_first_frame_and_times_out() {
+        let path = temp_config("alert-first-frame");
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "notify_low": true,
+                "notify_level": 20,
+                "alert_mode": "popup",
+                "devices": [{"id": "a", "label": "A 鼠标", "vid": "1", "pid": "2"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut state = state_at(&path);
+        assert!(state.apply_refresh(vec![status("a", BatteryState::Ok, Some(10), None)]));
+
+        let t0 = Instant::now();
+        assert!(matches!(
+            state.poll_alert_tick(t0).as_slice(),
+            [AlertTick::Show(_)]
+        ));
+        assert!(state.alert_showing);
+        assert!(state.alert_started.is_none());
+        // Waiting for the first frame: no hide, no queue advance.
+        assert!(
+            state
+                .poll_alert_tick(t0 + Duration::from_millis(ALERT_DISPLAY_MS + 1))
+                .is_empty()
+        );
+        assert!(state.current_alert.is_some());
+        // The window never paints: the show rolls back after the wait budget.
+        assert!(
+            state
+                .poll_alert_tick(t0 + Duration::from_millis(ALERT_FIRST_FRAME_WAIT_MS))
+                .is_empty()
+        );
+        assert!(!state.alert_showing);
+        assert!(state.current_alert.is_none());
+        assert!(state.alert_started.is_none());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn rollback_alert_show_restores_idle_state() {
+        let path = temp_config("alert-rollback");
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "notify_low": true,
+                "notify_level": 20,
+                "alert_mode": "popup",
+                "devices": [{"id": "a", "label": "A", "vid": "1", "pid": "2"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut state = state_at(&path);
+        assert!(state.apply_refresh(vec![status("a", BatteryState::Ok, Some(10), None)]));
+
+        let t0 = Instant::now();
+        assert!(matches!(
+            state.poll_alert_tick(t0).as_slice(),
+            [AlertTick::Show(_)]
+        ));
+        assert!(state.rollback_alert_show());
+        assert!(!state.alert_showing);
+        assert!(state.current_alert.is_none());
+        assert!(state.alert_started.is_none());
+        assert!(!state.rollback_alert_show(), "second rollback is a no-op");
+        assert!(
+            !state.mark_alert_visible(t0),
+            "a rolled-back show cannot start its timer"
+        );
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -1947,6 +2567,152 @@ mod tests {
             state.poll_alert_tick(Instant::now()).is_empty(),
             "one blink per evaluation"
         );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn diag_popover_resets_actual_model_and_keeps_target_identity() {
+        let path = temp_config("diag-popover");
+        let config = json!({
+            "devices": [{
+                "id": "d1",
+                "label": "测试设备",
+                "vid": "373B",
+                "pid": "10C9",
+                "profile": "vxe-v3-nk",
+                "link": "2.4G",
+                "instance": "8&25b48033"
+            }]
+        });
+        std::fs::write(&path, config.to_string()).unwrap();
+        let mut app = state_at(&path);
+        assert!(app.open_diag_popover("d1", (10.0, 20.0)));
+        let popover = app.diag.popover.as_ref().expect("popover");
+        assert_eq!(popover.device_id, "d1");
+        assert_eq!(popover.target.name, "测试设备");
+        assert_eq!(popover.target.profile, "vxe-v3-nk");
+        assert!(popover.target.identity.contains("****"));
+        assert!(app.set_diag_actual_model("A7 V2"));
+        assert_eq!(app.diag.actual_model, "A7 V2");
+        assert!(!app.set_diag_actual_model("A7 V2"));
+        assert!(app.close_diag_popover());
+        assert!(app.open_diag_popover("d1", (1.0, 2.0)));
+        assert_eq!(app.diag.actual_model, "", "reopen clears actual model draft");
+        assert!(app.set_diag_actual_model("X"));
+        assert_eq!(app.diag.actual_model, "X");
+        assert!(app.close_diag_popover());
+        assert!(!app.set_diag_actual_model("Y"));
+        assert!(!app.open_diag_popover("missing", (0.0, 0.0)));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn refresh_snapshot_does_not_overwrite_device_edits() {
+        let path = temp_config("refresh-stale-edits");
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "devices": [{"id": "a", "label": "旧名", "vid": "1", "pid": "2"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut state = state_at(&path);
+        let old_revision = state.devices_revision;
+        let (sender, receiver) = mpsc::channel();
+        state.refresh_rx = Some(receiver);
+        state.refreshing = true;
+
+        // 刷新在途：改名 + 新增同时发生。
+        state
+            .save_device(
+                json!({"id": "b", "label": "新设备", "vid": "3", "pid": "4"}),
+                None,
+            )
+            .unwrap();
+        state
+            .save_device_fields("a", Map::from_iter([("label".to_owned(), json!("新名"))]))
+            .unwrap();
+
+        // 旧快照回来：只有 a 的旧读数。
+        sender
+            .send((
+                old_revision,
+                vec![status("a", BatteryState::Ok, Some(77), None)],
+            ))
+            .unwrap();
+        assert!(state.poll_refresh());
+
+        assert_eq!(state.statuses.len(), 2, "new device must not vanish");
+        assert_eq!(state.statuses[0].label, "新名", "rename must survive");
+        assert_eq!(state.statuses[0].level, Some(77), "live reading kept for a");
+        assert_eq!(state.statuses[1].id, "b");
+        assert!(
+            state.refreshing,
+            "a fresh refresh was started for the new list"
+        );
+        assert!(state.refresh_rx.is_some());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn refresh_snapshot_drops_devices_removed_while_in_flight() {
+        let path = temp_config("refresh-stale-removed");
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&json!({
+                "devices": [
+                    {"id": "a", "label": "A", "vid": "1", "pid": "2"},
+                    {"id": "b", "label": "B", "vid": "3", "pid": "4"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut state = state_at(&path);
+        let old_revision = state.devices_revision;
+        // 模拟删除：store 删掉 b，devices/statuses 同步，版本递增。
+        state.store.remove_device("b").unwrap();
+        state.devices = state.store.devices().to_vec();
+        state.statuses.retain(|status| status.id != "b");
+        state.devices_revision = state.devices_revision.wrapping_add(1);
+
+        let (sender, receiver) = mpsc::channel();
+        state.refresh_rx = Some(receiver);
+        state.refreshing = true;
+        sender
+            .send((
+                old_revision,
+                vec![
+                    status("a", BatteryState::Ok, Some(50), None),
+                    status("b", BatteryState::Ok, Some(60), None),
+                ],
+            ))
+            .unwrap();
+        assert!(state.poll_refresh());
+        assert_eq!(state.statuses.len(), 1);
+        assert_eq!(state.statuses[0].id, "a");
+        assert!(state.refreshing, "re-read triggered for the new device list");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn reset_settings_clears_low_notify_state() {
+        let path = temp_config("reset-low-notify");
+        std::fs::write(
+            &path,
+            r#"{"devices":[{"id":"a","label":"A","vid":"1","pid":"2"}]}"#,
+        )
+        .unwrap();
+        let mut state = state_at(&path);
+        state.store.set("notify_low", json!(true)).unwrap();
+        state.store.set("notify_level", json!(20)).unwrap();
+        assert!(state.apply_refresh(vec![status("a", BatteryState::Ok, Some(10), None)]));
+        assert!(!state.low_notify.is_empty());
+
+        state.reset_settings().unwrap();
+
+        assert!(state.low_notify.is_empty(), "reset re-arms every device");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

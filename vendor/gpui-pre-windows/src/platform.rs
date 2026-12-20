@@ -465,10 +465,10 @@ impl WindowsPlatform {
                     };
                     for hwnd in all_windows.read().iter() {
                         unsafe {
+                            let visible = IsWindowVisible(hwnd.as_raw()).as_bool()
+                                && !IsIconic(hwnd.as_raw()).as_bool();
                             if let Some(signal_at) = signal_at {
-                                if IsWindowVisible(hwnd.as_raw()).as_bool()
-                                    && !IsIconic(hwnd.as_raw()).as_bool()
-                                {
+                                if visible {
                                     hwnd.frame_signal.record(signal_at, signal_source);
                                 } else {
                                     // Hidden windows may not consume WM_PAINT until shown again.
@@ -478,6 +478,18 @@ impl WindowsPlatform {
                             RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
                                 .ok()
                                 .log_err();
+                            if visible {
+                                // Click-through (WS_EX_TRANSPARENT) windows are
+                                // skipped by WM_PAINT synthesis while a sibling
+                                // window keeps repainting (e.g. a tooltip beside
+                                // an animating main window), so post it directly.
+                                let _ = PostMessageW(
+                                    Some(hwnd.as_raw()),
+                                    WM_PAINT,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
                         }
                     }
                 }

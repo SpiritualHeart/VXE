@@ -119,13 +119,18 @@ impl Hub {
             path,
             profile_id: profile.id.clone(),
         };
-        let Ok(listeners) = self.inner.lock() else {
-            return absent();
+        // Clone the shared cache handle and drop the map guard before waiting:
+        // the wait can last up to 2.5 s and must not block other devices/sync.
+        let cache = {
+            let Ok(listeners) = self.inner.lock() else {
+                return absent();
+            };
+            let Some(listener) = listeners.get(&key) else {
+                return absent();
+            };
+            Arc::clone(&listener.cache)
         };
-        let Some(listener) = listeners.get(&key) else {
-            return absent();
-        };
-        let (lock, signal) = &*listener.cache;
+        let (lock, signal) = &*cache;
         let Ok(mut cache) = lock.lock() else {
             return absent();
         };
@@ -176,18 +181,6 @@ impl Hub {
                 charging: false,
             },
             CacheState::Gone => absent(),
-        }
-    }
-
-    pub fn shutdown(&self) {
-        let Ok(mut listeners) = self.inner.lock() else {
-            return;
-        };
-        for (_, mut listener) in listeners.drain() {
-            listener.stop.store(true, Ordering::Relaxed);
-            if let Some(worker) = listener.worker.take() {
-                let _ = worker.join();
-            }
         }
     }
 }

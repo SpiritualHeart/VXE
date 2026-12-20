@@ -47,16 +47,17 @@ use crate::views::{AuxiliaryBackdrop, window_motion};
 // ---------------------------------------------------------------------------
 
 /// Design width.
+#[cfg(test)]
 pub const INSPECTOR_WIDTH: f32 = 400.0;
 /// Design height.
+#[cfg(test)]
 pub const INSPECTOR_HEIGHT: f32 = 630.0;
 /// Window corner radius.
 pub const INSPECTOR_RADIUS: f32 = 18.0;
 /// Header height.
 pub const INSPECTOR_HEADER_H: f32 = 86.0;
-/// Fixed footer height (unused since the footer was removed for parity).
-pub const INSPECTOR_FOOTER_H: f32 = 66.0;
 /// Scrollable body viewport: `630 − 78` (no footer).
+#[cfg(test)]
 pub const INSPECTOR_BODY_H: f32 = 544.0;
 /// Thumbnail block height.
 pub const INSPECTOR_THUMB_H: f32 = 112.0;
@@ -72,6 +73,7 @@ fn inspector_scroll_thumb(
 }
 
 /// Rotation presets shown as the segmented control (`0/90/180/270`).
+#[cfg(test)]
 pub const ROTATIONS: [u16; 4] = [0, 90, 180, 270];
 
 /// Ratio slider lower bound (`1 %`).
@@ -164,6 +166,7 @@ pub fn clamp_offset(value: f32) -> f32 {
 }
 
 /// Snap a free angle into the nearest `0/90/180/270` preset.
+#[cfg(test)]
 pub fn snap_rotation(deg: f32) -> u16 {
     if !deg.is_finite() {
         return 0;
@@ -247,14 +250,6 @@ impl InspectorDraft {
             icon: view.icon,
             has_image: text_of(value, "card_img") == "custom",
         }
-    }
-
-    /// Clamp every numeric field again.
-    pub fn normalize(&mut self) {
-        self.ratio = clamp_ratio(self.ratio);
-        self.dx = clamp_offset(self.dx);
-        self.dy = clamp_offset(self.dy);
-        self.rotation = clamp_rotation(self.rotation);
     }
 
     /// Set the image ratio; returns `true` when the draft changed.
@@ -464,6 +459,7 @@ pub struct InspectorView {
     scroll_generation: u64,
     scroll_active_until_ms: f64,
     backdrop: AuxiliaryBackdrop,
+    resize_gate: crate::views::ResizeBakeGate,
     _state_observation: Subscription,
 }
 
@@ -557,6 +553,7 @@ impl InspectorView {
             scroll_generation: 0,
             scroll_active_until_ms: 0.0,
             backdrop: AuxiliaryBackdrop::default(),
+            resize_gate: crate::views::ResizeBakeGate::new(),
             _state_observation: observation,
         }
     }
@@ -753,7 +750,7 @@ impl InspectorView {
     }
 
     /// `恢复默认`: reset every card-view field, then commit.
-    fn restore_defaults(&mut self, cx: &mut Context<Self>) {
+    fn restore_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.image_busy {
             return;
         }
@@ -761,18 +758,13 @@ impl InspectorView {
         if self.image_status.is_some() {
             return;
         }
-        self.draft.brand.clear();
-        self.draft.name.clear();
-        self.draft.wm.clear();
-        self.draft.ratio = 80.0;
-        self.draft.dx = 0.0;
-        self.draft.dy = 0.0;
-        self.draft.rotation = 0.0;
-        self.draft.shadow = true;
-        self.draft.glow = true;
-        self.draft.link = true;
-        self.draft.ident = true;
-        self.draft.power = true;
+        self.draft = InspectorDraft::default();
+        let name = self.draft.name.clone();
+        let wm = self.draft.wm.clone();
+        self.name_field
+            .update(cx, |field, cx| field.set_value(name, window, cx));
+        self.wm_field
+            .update(cx, |field, cx| field.set_value(wm, window, cx));
         self.commit_now(cx);
         cx.notify();
     }
@@ -807,6 +799,101 @@ impl InspectorView {
     }
 }
 
+
+impl InspectorView {
+    fn render_minimal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let (theme_id, motion) = {
+            let app = self.state.read(cx);
+            (
+                app.theme,
+                window_motion::panel_frame(app, SurfaceId::Inspector, window),
+            )
+        };
+        let pal = crate::views::minimal_style::pal(theme_id);
+        let metrics = window_motion::metrics(Metrics::default(), &motion);
+        let ink: Hsla = pal.ink;
+        let ink2: Hsla = pal.ink2;
+        let ink3: Hsla = pal.ink3;
+        let card = div()
+            .relative()
+            .size_full()
+            .rounded(px(metrics.s(16.0)))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.line)
+            .font_family(FONT_BODY)
+            .flex()
+            .flex_col()
+            .p(px(metrics.s(22.0)))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(text_el(
+                        "卡片设置",
+                        TextSpec::new(FONT_BODY, 18.0, FontWeight::BOLD),
+                        ink,
+                    ))
+                    .child(
+                        div()
+                            .id("min-inspector-close")
+                            .flex_none()
+                            .size(px(metrics.s(30.0)))
+                            .rounded(px(metrics.s(8.0)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.hover))
+                            .on_click(|_, _, _| {
+                                crate::state::send_global_action(AppAction::Hide(
+                                    SurfaceId::Inspector,
+                                ))
+                            })
+                            .child(vxe_ui::icons::line_icon(
+                                vxe_ui::icons::LineIconName::Close,
+                                metrics.s(14.0),
+                                ink2,
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(metrics.s(8.0)))
+                    .child(vxe_ui::icons::line_icon(
+                        vxe_ui::icons::LineIconName::Sliders,
+                        metrics.s(28.0),
+                        ink3,
+                    ))
+                    .child(text_el(
+                        "极简风格不提供卡片外观编辑",
+                        TextSpec::new(FONT_BODY, 15.0, FontWeight::SEMIBOLD),
+                        ink,
+                    ))
+                    .child(text_el(
+                        "设备卡片固定显示图标、电量与连接状态。",
+                        TextSpec::new(FONT_BODY, 12.5, FontWeight::NORMAL),
+                        ink3,
+                    )),
+            );
+        window_motion::wrap_panel(
+            self.state.read(cx),
+            SurfaceId::Inspector,
+            card,
+            &motion,
+            metrics,
+        )
+    }
+}
+
 impl Render for InspectorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self
@@ -815,6 +902,15 @@ impl Render for InspectorView {
             .awaiting_panel_bounds(SurfaceId::Inspector)
         {
             return div().size_full();
+        }
+        let minimal = {
+            let app = self.state.read(cx);
+            let minimal = crate::views::minimal_style::is_minimal(&app.store);
+            crate::views::minimal_style::sync_button_motion(minimal);
+            minimal
+        };
+        if minimal {
+            return self.render_minimal(window, cx);
         }
         let (theme, devices, motion, requested_target, channels) = {
             let app = self.state.read(cx);
@@ -834,12 +930,14 @@ impl Render for InspectorView {
         let tokens = theme.tokens;
         let metrics = window_motion::metrics(Metrics::default(), &motion);
         let style = ControlStyle::new(theme, metrics);
+        let settled = self.resize_gate.settled(motion.panel_size(window), cx);
         let (backdrop, label) = self.backdrop.panel_texture(
             theme,
             window,
             self.state.read(cx),
             motion,
             INSPECTOR_RADIUS,
+            settled,
         );
         let window_size = motion.panel_size(window);
         let ink: Hsla = tokens.ink().into();
@@ -1265,8 +1363,9 @@ impl Render for InspectorView {
                         ButtonSize::Sm,
                         None,
                         false,
-                        move |_, _, cx| {
-                            reset_entity.update(cx, |view, cx| view.restore_defaults(cx));
+                        move |_, window, cx| {
+                            reset_entity
+                                .update(cx, |view, cx| view.restore_defaults(window, cx));
                         },
                         style,
                     ))
@@ -1297,8 +1396,8 @@ impl Render for InspectorView {
                 .into_any_element()
         };
 
-        let body_height =
-            (window_size.1 / metrics.zoom - INSPECTOR_HEADER_H).clamp(0.0, INSPECTOR_BODY_H);
+        // The scroll body fills the window below the header at any height.
+        let body_height = (window_size.1 / metrics.zoom - INSPECTOR_HEADER_H).max(0.0);
         let thumb_scroll = self.scroll.clone();
         let thumb_color = tokens.color("thumb");
         let show_thumb = now_ms() < self.scroll_active_until_ms;

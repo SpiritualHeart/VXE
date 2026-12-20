@@ -144,6 +144,27 @@ impl Tokens {
         }
     }
 
+    /// Minimal-style dark tokens (solid surfaces, hairline borders, no shadows).
+    pub fn minimal_dark() -> &'static Tokens {
+        static DARK: OnceLock<Tokens> = OnceLock::new();
+        DARK.get_or_init(|| build_minimal(ThemeId::Dark))
+    }
+
+    /// Minimal-style light tokens.
+    pub fn minimal_light() -> &'static Tokens {
+        static LIGHT: OnceLock<Tokens> = OnceLock::new();
+        LIGHT.get_or_init(|| build_minimal(ThemeId::Light))
+    }
+
+    /// Minimal-style tokens for a theme id.
+    pub fn minimal(theme: ThemeId) -> &'static Tokens {
+        if theme.is_light() {
+            Self::minimal_light()
+        } else {
+            Self::minimal_dark()
+        }
+    }
+
     pub fn theme(&self) -> ThemeId {
         self.theme
     }
@@ -339,36 +360,8 @@ impl Tokens {
         self.font("font-num")
     }
 
-    pub fn fs_title(&self) -> f32 {
-        self.length("fs-title")
-    }
-
-    pub fn fs_h2(&self) -> f32 {
-        self.length("fs-h2")
-    }
-
-    pub fn fs_label(&self) -> f32 {
-        self.length("fs-label")
-    }
-
-    pub fn fs_body(&self) -> f32 {
-        self.length("fs-body")
-    }
-
-    pub fn fs_hint(&self) -> f32 {
-        self.length("fs-hint")
-    }
-
-    pub fn fs_micro(&self) -> f32 {
-        self.length("fs-micro")
-    }
-
     pub fn speed(&self) -> f32 {
         self.duration("speed")
-    }
-
-    pub fn dur_page(&self) -> f32 {
-        self.duration("dur-page")
     }
 
     pub fn dur_fast(&self) -> f32 {
@@ -447,6 +440,35 @@ fn build(theme: ThemeId) -> Tokens {
         } else {
             dark_declarations.len()
         },
+    }
+}
+
+fn build_minimal(theme: ThemeId) -> Tokens {
+    let sources: &[&str] = if theme.is_light() {
+        &[":root", ".theme-light", ".theme-minimal", ".theme-minimal-light"]
+    } else {
+        &[":root", ".theme-minimal"]
+    };
+    let mut cascade: HashMap<&'static str, String> = HashMap::new();
+    for selector in sources {
+        let Some(body) = find_block(TOKENS_CSS, selector) else {
+            continue;
+        };
+        for (name, value) in parse_declarations(body) {
+            cascade.insert(token_key(name), compact(value));
+        }
+    }
+    let resolved = resolve_all(&cascade);
+    let mut values = HashMap::with_capacity(resolved.len());
+    for (&name, text) in &resolved {
+        values.insert(name, parse_value(text));
+    }
+    let declarations = cascade.len();
+    Tokens {
+        theme,
+        values,
+        raw: resolved,
+        declarations,
     }
 }
 
@@ -838,7 +860,7 @@ fn is_font_list(text: &str) -> bool {
 // Colors
 // -------------------------------------------------------------------------
 
-fn parse_color(text: &str) -> Option<Rgba> {
+pub(crate) fn parse_color(text: &str) -> Option<Rgba> {
     let text = text.trim();
     let lower = text.to_ascii_lowercase();
     match lower.as_str() {
@@ -998,17 +1020,29 @@ fn parse_color_mix(text: &str) -> Option<Rgba> {
     first_weight /= total;
     second_weight /= total;
 
+    Some(mix(first, first_weight, second, second_weight))
+}
+
+/// CSS `color-mix(in srgb, first first_weight, second second_weight)`: gamma
+/// channels blended with premultiplied alpha, weights normalised here.
+pub(crate) fn mix(first: Rgba, first_weight: f32, second: Rgba, second_weight: f32) -> Rgba {
+    let (mut first_weight, mut second_weight) = (first_weight.max(0.0), second_weight.max(0.0));
+    let total = first_weight + second_weight;
+    if total <= f32::EPSILON {
+        return Rgba::default();
+    }
+    first_weight /= total;
+    second_weight /= total;
     let alpha = first.a * first_weight + second.a * second_weight;
     if alpha <= f32::EPSILON {
-        return Some(Rgba::default());
+        return Rgba::default();
     }
-    // CSS `in srgb` mixes gamma-encoded channels with premultiplied alpha.
-    Some(Rgba {
+    Rgba {
         r: (first.r * first.a * first_weight + second.r * second.a * second_weight) / alpha,
         g: (first.g * first.a * first_weight + second.g * second.a * second_weight) / alpha,
         b: (first.b * first.a * first_weight + second.b * second.a * second_weight) / alpha,
         a: alpha,
-    })
+    }
 }
 
 fn split_color_percent(spec: &str) -> (&str, Option<f32>) {
@@ -1026,7 +1060,7 @@ fn split_color_percent(spec: &str) -> (&str, Option<f32>) {
     (spec, None)
 }
 
-fn split_top_level(text: &str, delimiter: char) -> Vec<&str> {
+pub(crate) fn split_top_level(text: &str, delimiter: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0i32;
     let mut start = 0usize;

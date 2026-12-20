@@ -4,7 +4,13 @@
 # 调试沙箱与临时文件
 /_sandbox/
 *.log
+# 诊断日志（反馈表不支持 .log，改用 .txt）
+diag-normal*.txt
+diag-full*.txt
 *.tmp
 
 # release 为编译产物目录，整体忽略（exe 由源码随时重编译，不进历史）
 /release/
+
+# HTML 预览/参考页，不入库
+/previews/

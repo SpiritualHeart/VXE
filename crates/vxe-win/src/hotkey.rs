@@ -18,20 +18,17 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, UnregisterClassW, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_HOTKEY, WNDCLASSW, WNDPROC, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_POPUP,
+    DefWindowProcW, DestroyWindow, PostMessageW, PostQuitMessage, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_HOTKEY,
 };
-use windows::core::PCWSTR;
+
+use crate::hidden_window::{HiddenWindow, message_loop, unique_class};
 
 /// `MOD_ALT` (`MOD_*` modifier bits as passed to `RegisterHotKey`).
 pub const MOD_ALT: u32 = 0x0001;
@@ -51,8 +48,6 @@ const HOTKEY_ID_A: i32 = 1;
 const HOTKEY_ID_B: i32 = 2;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 const START_TIMEOUT: Duration = Duration::from_secs(5);
-
-static CLASS_SEQ: AtomicU32 = AtomicU32::new(0);
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -365,7 +360,8 @@ fn build_state(
     commands: Receiver<HotkeyCommand>,
     events: Sender<HotkeyEvent>,
 ) -> Result<HotkeyState, HotkeyError> {
-    let window = HiddenWindow::create("VXE.Hotkey.", "VXE hotkey", Some(window_proc))
+    let class = unique_class("VXE.Hotkey.");
+    let window = HiddenWindow::create(&class, "VXE hotkey", Some(window_proc))
         .map_err(HotkeyError::Window)?;
     let mut binding = Binding {
         hwnd: window.hwnd,
@@ -384,22 +380,6 @@ fn build_state(
     })
 }
 
-fn message_loop() {
-    let mut message = MSG::default();
-    loop {
-        // SAFETY: `message` is a valid MSG; (None, 0, 0) retrieves all thread messages.
-        let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
-        if result.0 == 0 || result.0 == -1 {
-            break;
-        }
-        // SAFETY: standard translation/dispatch for the message just retrieved.
-        unsafe {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-}
-
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     msg: u32,
@@ -413,7 +393,7 @@ unsafe extern "system" fn window_proc(
                     if let Some((_, id)) = state.active.take() {
                         state.binding.unregister(id);
                     }
-                    state.window.window_created = false;
+                    state.window.mark_destroyed();
                 }
             });
             // SAFETY: `hwnd` belongs to this window procedure and is valid until
@@ -550,98 +530,6 @@ fn key_label(vk: u32) -> String {
         _ => None,
     };
     named.map_or_else(|| format!("VK_{vk:02X}"), str::to_owned)
-}
-
-/// Hidden top-level `WS_POPUP` window that owns the hotkey registration.
-struct HiddenWindow {
-    hinstance: HINSTANCE,
-    class_name: Vec<u16>,
-    class_registered: bool,
-    hwnd: HWND,
-    window_created: bool,
-}
-
-impl HiddenWindow {
-    fn create(prefix: &str, title: &str, proc: WNDPROC) -> Result<Self, String> {
-        // SAFETY: a null module name requests the current process module.
-        let module = unsafe { GetModuleHandleW(PCWSTR::null()) }
-            .map_err(|error| format!("GetModuleHandleW: {error}"))?;
-        let hinstance = HINSTANCE(module.0);
-
-        let class_name = wide(&format!(
-            "{prefix}{}",
-            CLASS_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        // SAFETY: WNDCLASSW is plain data; zeroed is the documented "not set" state.
-        let wndclass = WNDCLASSW {
-            lpfnWndProc: proc,
-            hInstance: hinstance,
-            lpszClassName: PCWSTR(class_name.as_ptr()),
-            ..unsafe { std::mem::zeroed() }
-        };
-        // SAFETY: `class_name` is NUL-terminated and stays alive in `Self`.
-        let atom = unsafe { RegisterClassW(&wndclass) };
-        if atom == 0 {
-            return Err(format!(
-                "RegisterClassW: {}",
-                windows::core::Error::from_thread()
-            ));
-        }
-        let mut window = Self {
-            hinstance,
-            class_name,
-            class_registered: true,
-            hwnd: HWND::default(),
-            window_created: false,
-        };
-
-        let title = wide(title);
-        // SAFETY: class/title are NUL-terminated; parent None keeps this a
-        // hidden top-level WS_POPUP window.
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                PCWSTR(window.class_name.as_ptr()),
-                PCWSTR(title.as_ptr()),
-                WS_POPUP,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                Some(hinstance),
-                None,
-            )
-        }
-        .map_err(|error| format!("CreateWindowExW: {error}"))?;
-        window.hwnd = hwnd;
-        window.window_created = true;
-        Ok(window)
-    }
-}
-
-impl Drop for HiddenWindow {
-    fn drop(&mut self) {
-        if self.window_created {
-            self.window_created = false;
-            // SAFETY: the window belongs to this thread and is not used after Drop.
-            unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            }
-        }
-        if self.class_registered {
-            self.class_registered = false;
-            // SAFETY: no windows of this class remain on this thread.
-            unsafe {
-                let _ = UnregisterClassW(PCWSTR(self.class_name.as_ptr()), Some(self.hinstance));
-            }
-        }
-    }
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(test)]

@@ -1,8 +1,9 @@
-//! Tray menu view (212 × 170).
+//! Tray menu view (100 × 137).
 //!
-//! Glass card over the wallpaper: 34 px header (app icon + VXE + 本地 HID),
-//! two 37 px actions (`打开面板` / `立即刷新`), a hairline separator and the
-//! red-tinted `退出应用` row. The window itself is the card.
+//! Glass card over the wallpaper: 28 px header (app icon left, VXE right-aligned),
+//! three 30 px actions (`打开面板` / `立即刷新` / `退出应用`) with labels
+//! right-aligned and a hairline separator before the red-tinted quit row.
+//! The window itself is the card.
 
 use gpui::prelude::*;
 use gpui::{
@@ -22,13 +23,15 @@ use crate::views::{AuxiliaryBackdrop, assets, window_motion};
 
 type MenuClick = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static>;
 
-pub const MENU_WIDTH: f32 = 212.0;
-pub const MENU_HEIGHT: f32 = 170.0;
-pub const MENU_ITEM_H: f32 = 37.0;
-pub const MENU_HEAD_H: f32 = 34.0;
-pub const MENU_PAD: f32 = 8.0;
+#[cfg(test)]
+pub const MENU_WIDTH: f32 = 100.0;
+#[cfg(test)]
+pub const MENU_HEIGHT: f32 = 137.0;
+pub const MENU_ITEM_H: f32 = 30.0;
+pub const MENU_HEAD_H: f32 = 28.0;
+pub const MENU_PAD: f32 = 6.0;
 pub const MENU_SEP_H: f32 = 1.0;
-pub const MENU_SEP_MARGIN: f32 = 4.0;
+pub const MENU_SEP_MARGIN: f32 = 3.0;
 
 /// Decide whether a keystroke dismisses the tray menu.
 ///
@@ -72,8 +75,15 @@ impl MenuView {
 impl Render for MenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let app = self.state.read(cx);
-        let theme = Theme::from_id(app.theme);
-        let texture = self.backdrop.texture(theme, window, app);
+        let minimal = crate::views::minimal_style::is_minimal(&app.store);
+        crate::views::minimal_style::sync_button_motion(minimal);
+        let theme_id = app.theme;
+        let theme = if minimal {
+            Theme::minimal(theme_id)
+        } else {
+            Theme::from_id(theme_id)
+        };
+        let texture = (!minimal).then(|| self.backdrop.texture(theme, window, app));
         let viewport = window.viewport_size();
         let window_size = (f32::from(viewport.width), f32::from(viewport.height));
         let tokens = theme.tokens;
@@ -86,7 +96,6 @@ impl Render for MenuView {
             &motion,
         );
         let ink: Hsla = tokens.ink().into();
-        let ink3: Hsla = tokens.ink3().into();
         let hover_bg: Hsla = tokens.color("surface-hover").into();
         let low: Hsla = tokens.color("low").into();
         let card: Hsla = tokens.color("card").into();
@@ -106,22 +115,35 @@ impl Render for MenuView {
                     on_click: MenuClick| {
             div()
                 .id(id)
+                .relative()
                 .h(px(metrics.s(MENU_ITEM_H)))
-                .px(px(metrics.s(10.0)))
-                .rounded(px(metrics.s(12.0)))
+                .w_full()
+                .rounded(px(metrics.s(8.0)))
                 .flex()
                 .items_center()
-                .gap(px(metrics.s(10.0)))
+                .justify_end()
+                .pr(px(metrics.s(8.0)))
                 .cursor_pointer()
                 .text_color(color)
                 .hover(move |style| style.bg(hover_bg).text_color(hover_color))
                 .on_click(on_click)
-                .child(line_icon(glyph, metrics.s(17.0), color))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(metrics.s(2.0)))
+                        .top_0()
+                        .h_full()
+                        .w(px(metrics.s(18.0)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(line_icon(glyph, metrics.s(14.0), color)),
+                )
                 .child(
                     div()
                         .font_family(FONT_BODY)
-                        .text_size(px(metrics.s(14.0)))
-                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(metrics.s(12.0)))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .child(label),
                 )
                 .press_feedback()
@@ -135,18 +157,23 @@ impl Render for MenuView {
             .flex_col()
             .child(
                 div()
+                    .relative()
                     .flex_none()
                     .h(px(metrics.s(MENU_HEAD_H)))
-                    .px(px(metrics.s(6.0)))
+                    .w_full()
                     .flex()
                     .items_center()
-                    .gap(px(metrics.s(9.0)))
+                    .justify_end()
+                    .pr(px(metrics.s(8.0)))
                     .when_some(icon, |el, image| {
                         el.child(
                             div()
+                                .absolute()
+                                .left(px(metrics.s(2.0)))
+                                .top(px(metrics.s((MENU_HEAD_H - 18.0) * 0.5)))
                                 .flex_none()
-                                .w(px(metrics.s(24.0)))
-                                .h(px(metrics.s(24.0)))
+                                .w(px(metrics.s(18.0)))
+                                .h(px(metrics.s(18.0)))
                                 .child(
                                     img(ImageSource::Render(image))
                                         .size_full()
@@ -157,19 +184,10 @@ impl Render for MenuView {
                     .child(
                         div()
                             .font_family(FONT_BODY)
-                            .text_size(px(metrics.s(13.0)))
+                            .text_size(px(metrics.s(10.5)))
                             .font_weight(FontWeight::BOLD)
                             .text_color(ink)
                             .child("VXE"),
-                    )
-                    .child(
-                        div()
-                            .ml_auto()
-                            .font_family(FONT_BODY)
-                            .text_size(px(metrics.s(11.5)))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(ink3)
-                            .child("本地 HID"),
                     ),
             )
             .child(item(
@@ -218,17 +236,26 @@ impl Render for MenuView {
                 }),
             ));
 
+        let pal = crate::views::minimal_style::pal(theme_id);
         let root = div()
             .relative()
             .size_full()
             .overflow_hidden()
             .rounded(px(metrics.s(16.0)))
-            .when(tokens.theme().is_light(), |el| {
+            .when(minimal, |el| {
+                el.bg(pal.surface).border_1().border_color(pal.line)
+            })
+            .when(!minimal && tokens.theme().is_light(), |el| {
                 el.border_1().border_color(tokens.color("card-line"))
             })
             .font_family(FONT_BODY)
-            .when(tokens.theme().is_light(), |el| el.bg(tokens.color("bg")))
-            .child(window_texture(texture, window_size, 16.0, metrics));
+            .when(!minimal && tokens.theme().is_light(), |el| {
+                el.bg(tokens.color("bg"))
+            })
+            .children(
+                texture
+                    .map(|texture| window_texture(texture, window_size, 16.0, metrics)),
+            );
         // Key events fall back to the root dispatch node when nothing inside
         // the menu is focused, so the Escape listener belongs here.
         let escape_entity = cx.entity();
@@ -248,15 +275,15 @@ mod tests {
 
     #[test]
     fn menu_geometry_matches_vue() {
-        assert_eq!(MENU_WIDTH, 212.0);
-        assert_eq!(MENU_HEIGHT, 170.0);
-        assert_eq!(MENU_ITEM_H, 37.0);
-        assert_eq!(MENU_HEAD_H, 34.0);
+        assert_eq!(MENU_WIDTH, 100.0);
+        assert_eq!(MENU_HEIGHT, 137.0);
+        assert_eq!(MENU_ITEM_H, 30.0);
+        assert_eq!(MENU_HEAD_H, 28.0);
     }
 
     #[test]
     fn sections_fill_the_menu_height() {
-        // 8 + 34 + 3×37 + (1 + 2×4) + 8 = 170
+        // 6 + 28 + 3×30 + (1 + 2×3) + 6 = 137
         let total =
             MENU_PAD * 2.0 + MENU_HEAD_H + MENU_ITEM_H * 3.0 + MENU_SEP_H + MENU_SEP_MARGIN * 2.0;
         assert!((total - MENU_HEIGHT).abs() < 0.01);

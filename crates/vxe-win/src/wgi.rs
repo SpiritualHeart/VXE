@@ -19,6 +19,8 @@ pub struct PadDevice {
     pub label: String,
     pub level: u8,
     pub charging: bool,
+    pub vendor_id: u16,
+    pub product_id: u16,
 }
 
 /// Windows 对「读不到容量」的设备会合成一份 `rem == full == 1000` 的假满报告，
@@ -69,14 +71,66 @@ pub fn read_all() -> Vec<PadDevice> {
         let Some(level) = level_of(&report) else {
             continue;
         };
+        let vendor_id = controller.HardwareVendorId().unwrap_or(0);
+        let product_id = controller.HardwareProductId().unwrap_or(0);
+        let label = controller
+            .DisplayName()
+            .ok()
+            .map(|name| name.to_string())
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("手柄 {}", index + 1));
         out.push(PadDevice {
             index: index as u32,
-            label: format!("手柄 {}", index + 1),
+            label,
             level,
             charging: charging_of(&report),
+            vendor_id,
+            product_id,
         });
     }
     out
+}
+
+/// 诊断用：只枚举目标槽位并读取其电池报告（不查询其它手柄）。
+pub fn diagnose_target(index: u32) -> crate::diag::TargetProbe {
+    use crate::diag::TargetProbe;
+    let Ok(controllers) = RawGameController::RawGameControllers() else {
+        return TargetProbe::offline("Windows.Gaming.Input 枚举 API 失败（WinRT 不可用）");
+    };
+    let controllers: Vec<_> = controllers.into_iter().collect();
+    let total = controllers.len();
+    let Some(controller) = controllers.into_iter().nth(index as usize) else {
+        return TargetProbe::offline(format!(
+            "Windows.Gaming.Input 当前枚举 {total} 个手柄，未找到槽位 {index}"
+        ));
+    };
+    let label = controller
+        .DisplayName()
+        .ok()
+        .map(|name| name.to_string())
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| format!("手柄 {}", index + 1));
+    let report = match controller.TryGetBatteryReport() {
+        Ok(report) => report,
+        Err(error) => {
+            return TargetProbe::present(
+                Err(format!("TryGetBatteryReport 失败：{error}")),
+                format!("WGI 槽位 {index} 在线（{label}），但电池报告 API 失败"),
+            );
+        }
+    };
+    match level_of(&report) {
+        Some(level) => TargetProbe::present(
+            Ok(Some((level, charging_of(&report)))),
+            format!("Windows.Gaming.Input API 返回 {level}%（{label}）"),
+        ),
+        None => TargetProbe::present(
+            Ok(None),
+            format!("WGI 槽位 {index} 在线（{label}），电量报告无有效容量/为合成满电假报告"),
+        ),
+    }
 }
 
 #[cfg(test)]

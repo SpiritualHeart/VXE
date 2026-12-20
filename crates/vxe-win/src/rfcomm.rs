@@ -69,12 +69,12 @@
 //! - **充电盒电量确实在索引 7**，但**只在 Buds Plus 及之后**；第一代 Buds 的
 //!   索引 7 是环境声开关。所以 [`extended_status_case_battery`] 必须由调用方
 //!   在确认机型后才用。
-//! - **CRC 就是本模块的 [`crc16_xmodem`]**（`0x1021` / 初值 0），已用上游
+//! - **CRC 就是本模块的 `crc16_xmodem`**（`0x1021` / 初值 0），已用上游
 //!   `Crc16.cs` 注释里的真实报文向量验证。
 //!
 //! 上游自身的 Encode/Decode 在请求位上不一致（Encode 对 Response 置 `0x1000`，
-//! Decode 却把 `0x1000` 读成 Request）。本模块的 [`decode_frame`] 按 Decode 的
-//! 解释读，只用于收状态，不受影响。
+//! Decode 却把 `0x1000` 读成 Request）。本模块的 [`decode_frame_with`] 按规格
+//! 解释，只用于收状态，不受影响。
 //!
 //! # 机型规格（13 个机型已全部收录）
 //!
@@ -100,6 +100,7 @@ use std::time::{Duration, Instant};
 use vxe_core::battery::ChannelLevel;
 
 use crate::bleadv::TwsReading;
+use crate::util::crc16_xmodem;
 use crate::rfcomm_brands;
 use crate::rfcomm_sdp;
 use crate::rfcomm_socket;
@@ -119,25 +120,6 @@ pub struct RfcommDevice {
     pub label: String,
     pub level: u8,
     pub channels: Vec<ChannelLevel>,
-}
-
-/// CRC-16/XMODEM（多项式 `0x1021`，初值 `0x0000`，无反射）。
-///
-/// Galaxy Buds 的帧尾校验用这个；初值与反射方式跟 DUML 的
-/// CRC-16/CCITT 反向（`0x8408` / 初值 `0x3692`）不同，别混用。
-pub fn crc16_xmodem(data: &[u8]) -> u16 {
-    let mut crc: u16 = 0x0000;
-    for byte in data {
-        crc ^= u16::from(*byte) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x1021
-            } else {
-                crc << 1
-            };
-        }
-    }
-    crc
 }
 
 /// 蓝牙地址 → 12 位十六进制 MAC。短地址必须补零，否则去重键会撞。
@@ -193,48 +175,6 @@ pub fn encode_frame(som: u8, eom: u8, id: u8, payload: &[u8], is_request: bool) 
     out.extend_from_slice(&crc.to_le_bytes());
     out.push(eom);
     out
-}
-
-/// 解码一帧；SOM/EOM 不符、长度不足或 CRC 不对都返回 `None`。
-///
-/// CRC 校验沿用上游的做法：把收到的两个 CRC 字节**按大端顺序**接到
-/// `id + payload` 后面再算一遍，结果必须是 0。
-pub fn decode_frame(som: u8, eom: u8, raw: &[u8]) -> Option<Frame> {
-    // SOM + 2 字节头 + id + 2 字节 CRC + EOM 至少 7 字节。
-    if raw.len() < 7 || raw[0] != som || *raw.last()? != eom {
-        return None;
-    }
-    let header = u16::from_le_bytes([raw[1], raw[2]]);
-    let is_fragment = header & HEADER_FRAGMENT != 0;
-    let is_request = header & HEADER_REQUEST != 0;
-    let size = usize::from(header & HEADER_SIZE_MASK);
-    // size 含 id 与 CRC；payload 长度要把这两项扣掉。
-    let payload_len = size.checked_sub(3)?;
-    let id = raw[3];
-    let payload_end = 4 + payload_len;
-    let crc_at = payload_end;
-    if raw.len() != payload_end + 3 {
-        return None;
-    }
-    let payload = raw[4..payload_end].to_vec();
-    let crc_lo = raw[crc_at];
-    let crc_hi = raw[crc_at + 1];
-
-    let mut verify = Vec::with_capacity(1 + payload.len() + 2);
-    verify.push(id);
-    verify.extend_from_slice(&payload);
-    // 大端顺序追加，与上游 Decode 的 `crcData[^2]=crc2; crcData[^1]=crc1` 一致。
-    verify.push(crc_hi);
-    verify.push(crc_lo);
-    if crc16_xmodem(&verify) != 0 {
-        return None;
-    }
-    Some(Frame {
-        id,
-        payload,
-        is_request,
-        is_fragment,
-    })
 }
 
 /// 从扩展状态更新载荷里取左右耳电量（索引 2 / 3，全机型一致）。
@@ -379,6 +319,25 @@ pub const ALL_MODELS: &[ModelSpec] = &[
     },
 ];
 
+/// 设备库用：把 [`ALL_MODELS`] 导出为具名通用通道型号（三星 Galaxy Buds 系列）。
+pub fn named_models() -> Vec<vxe_core::library::NamedChannelModel> {
+    use vxe_core::library::{DeviceKind, NamedChannelModel};
+    ALL_MODELS
+        .iter()
+        .map(|spec| {
+            NamedChannelModel::new(
+                format!("三星 Samsung {} 耳机", spec.name),
+                "三星 Samsung",
+                DeviceKind::Headset,
+                LINK,
+                Vec::new(),
+                format!("{} Samsung Galaxy Buds RFCOMM 分路电量 耳机", spec.name),
+                PROFILE_ID,
+            )
+        })
+        .collect()
+}
+
 /// 按机型规格解码一帧；两种头格式都支持。
 pub fn decode_frame_with(spec: ModelSpec, raw: &[u8]) -> Option<Frame> {
     // SOM + 头 2B + id + 2B CRC + EOM 至少 7 字节。
@@ -497,7 +456,15 @@ fn take_frame(buffer: &mut Vec<u8>) -> Option<(ModelSpec, Frame)> {
             buffer.remove(0);
             continue;
         };
-        let len = frame_len(spec, buffer)?;
+        if buffer.len() < 3 {
+            return None;
+        }
+        let Some(len) = frame_len(spec, buffer) else {
+            // The byte only looks like SOM and the header size is bogus: drop
+            // it and resync instead of getting stuck on the same byte forever.
+            buffer.remove(0);
+            continue;
+        };
         if buffer.len() < len {
             return None;
         }
@@ -871,6 +838,36 @@ pub fn read_all() -> Vec<RfcommDevice> {
     guard.values().map(|entry| entry.device.clone()).collect()
 }
 
+/// 诊断用：只读取 RFCOMM 后台轮询缓存中的目标 MAC 结果（不主动连接）。
+pub fn diagnose_target(addr: &str) -> crate::diag::TargetProbe {
+    use crate::diag::TargetProbe;
+    let want: String = addr
+        .chars()
+        .filter(|ch| ch.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if want.is_empty() {
+        return TargetProbe::offline("配置缺少蓝牙地址（bt_addr）");
+    }
+    if let Some(device) = read_all()
+        .into_iter()
+        .find(|device| device.addr.eq_ignore_ascii_case(&want))
+    {
+        return TargetProbe::present(
+            Ok(Some((device.level, false))),
+            format!(
+                "RFCOMM 后台轮询缓存（60 s）命中：电量 {}%（{}，通道明细 {} 路）；系统通道不伪造帧",
+                device.level,
+                device.label,
+                device.channels.len()
+            ),
+        );
+    }
+    TargetProbe::offline(
+        "RFCOMM 后台轮询缓存未命中该 MAC（SDP+连接轮询 60 s，缓存 180 s 过期；可能离线/未连接/尚未刷新）",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -878,6 +875,7 @@ mod tests {
 
     use crate::rfcomm_brands;
     use crate::rfcomm_socket::RfcommIo;
+    use crate::util::crc16_xmodem;
 
     struct FakeSocket {
         responses: RefCell<VecDeque<Vec<u8>>>,
@@ -947,7 +945,7 @@ mod tests {
         let mut response = vec![
             0x55, 0x60, 0x01, 0x07, 0x40, 0x07, 0, 1, 3, 0x02, 90, 0x03, 85, 0x04, 60,
         ];
-        let crc = rfcomm_brands::crc16_modbus(&response);
+        let crc = crate::util::crc16_modbus(&response);
         response.extend_from_slice(&crc.to_le_bytes());
         let socket = FakeSocket::new(vec![response]);
         let device = super::read_nothing(&socket, 1, "Nothing").expect("Nothing reply");
@@ -985,7 +983,7 @@ mod tests {
     }
 
     use super::{
-        BUDS_2019, BUDS_PLUS, MSG_EXTENDED_STATUS_UPDATED, PROFILE_ID, crc16_xmodem, decode_frame,
+        BUDS_2019, BUDS_PLUS, MSG_EXTENDED_STATUS_UPDATED, PROFILE_ID,
         decode_frame_with, encode_frame, extended_status_case_battery, extended_status_ear_battery,
         mac_of,
     };
@@ -1069,6 +1067,19 @@ mod tests {
         buffer.extend_from_slice(&frame);
         let (_, got) = take_frame(&mut buffer).expect("应跳过噪声");
         assert_eq!(got.payload, UPSTREAM_PAYLOAD);
+    }
+
+    #[test]
+    fn take_frame_resyncs_past_a_bad_som_header() {
+        // 首字节碰巧等于 SOM，但头里 size=0（< 3）不是合法帧头。
+        let frame = encode_frame(0xFD, 0xDD, UPSTREAM_MSG_ID, &UPSTREAM_PAYLOAD, false);
+        let mut buffer = vec![0xFD, 0x00, 0x00];
+        buffer.extend_from_slice(&frame);
+        let before = buffer.len();
+        let (spec, got) = take_frame(&mut buffer).expect("坏头后应能重新同步");
+        assert_eq!(spec.som, 0xFD);
+        assert_eq!(got.payload, UPSTREAM_PAYLOAD);
+        assert_eq!(buffer.len(), before - 3 - frame.len());
     }
 
     #[test]
@@ -1190,7 +1201,7 @@ mod tests {
         assert_eq!(header & 0x03FF, 17);
         assert_ne!(header & 0x1000, 0);
 
-        let decoded = decode_frame(0xFD, 0xDD, &frame).expect("应能解回");
+        let decoded = decode_frame_with(BUDS_PLUS, &frame).expect("应能解回");
         assert_eq!(decoded.id, UPSTREAM_MSG_ID);
         assert_eq!(decoded.payload, UPSTREAM_PAYLOAD);
         assert!(decoded.is_request);
@@ -1203,13 +1214,15 @@ mod tests {
         // 改一个载荷字节：CRC 不再匹配。
         let mut tampered = frame.clone();
         tampered[5] ^= 0xFF;
-        assert!(decode_frame(0xFD, 0xDD, &tampered).is_none());
+        assert!(decode_frame_with(BUDS_PLUS, &tampered).is_none());
         // SOM / EOM 不符。
-        assert!(decode_frame(0xFE, 0xDD, &frame).is_none());
-        assert!(decode_frame(0xFD, 0xEE, &frame).is_none());
+        assert!(decode_frame_with(BUDS_2019, &frame).is_none());
+        let mut bad_eom = frame.clone();
+        *bad_eom.last_mut().unwrap() = 0xEE;
+        assert!(decode_frame_with(BUDS_PLUS, &bad_eom).is_none());
         // 截断。
-        assert!(decode_frame(0xFD, 0xDD, &frame[..frame.len() - 1]).is_none());
-        assert!(decode_frame(0xFD, 0xDD, &[0xFD, 0x00]).is_none());
+        assert!(decode_frame_with(BUDS_PLUS, &frame[..frame.len() - 1]).is_none());
+        assert!(decode_frame_with(BUDS_PLUS, &[0xFD, 0x00]).is_none());
     }
 
     #[test]

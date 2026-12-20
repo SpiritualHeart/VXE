@@ -16,6 +16,9 @@ pub fn transform(frame: &[u8], mode: ByteTransform) -> Cow<'_, [u8]> {
 }
 
 pub fn apply_request_checksum(frame: &mut [u8], spec: &ChecksumSpec) -> Result<(), String> {
+    if target_range(spec, frame.len()).is_none() {
+        return Err("checksum.target 越界".to_string());
+    }
     if spec.zero_target {
         zero_target(frame, spec)?;
     }
@@ -176,6 +179,24 @@ mod tests {
         apply_request_checksum(&mut frame, &s).unwrap();
         assert_eq!(frame[4], 0x55u8.wrapping_sub(0x10 + 0x20 + 0x30 + 0x40));
         assert!(verify_checksum(&frame, &s));
+    }
+
+    #[test]
+    fn request_checksum_rejects_target_outside_the_frame() {
+        let s = ChecksumSpec {
+            algo: ChecksumAlgo::Sum8,
+            start: 0,
+            end: 3,
+            target: 10,
+            endian: ChecksumEndian::Little,
+            out: ChecksumOut::Raw,
+            base: None,
+            zero_target: false,
+        };
+        let mut frame = [1u8, 2, 3, 4, 5];
+        let before = frame;
+        assert!(apply_request_checksum(&mut frame, &s).is_err());
+        assert_eq!(frame, before, "frame stays untouched on error");
     }
 
     #[test]

@@ -133,6 +133,9 @@ pub fn evaluate(
     if !settings.notify_low {
         return Vec::new();
     }
+    // Forget devices that are no longer configured so a re-added device
+    // starts freshly armed.
+    states.retain(|id, _| statuses.iter().any(|status| &status.id == id));
     let mut pending = Vec::new();
     for status in statuses {
         if status.state != BatteryState::Ok {
@@ -173,6 +176,7 @@ pub fn payload_for(settings: &AlertSettings, status: &DeviceStatus, level: u8) -
             &settings.band_colors,
         )),
     )
+    .with_device_id(status.id.clone())
 }
 
 /// Run the state machine against the current statuses.
@@ -188,7 +192,12 @@ pub fn process_refresh(app: &mut AppState, statuses: &[DeviceStatus]) -> Vec<Ale
 ///
 /// Returns `true` when the queue had been idle (the caller may show it now).
 pub fn enqueue(queue: &mut AlertQueue, payload: AlertPayload) -> bool {
-    queue.push(payload.to_value(), format!("device:{}", payload.device))
+    let key = if payload.device_id.is_empty() {
+        format!("device:{}", payload.device)
+    } else {
+        format!("device:{}", payload.device_id)
+    };
+    queue.push(payload.to_value(), key)
 }
 
 pub fn enqueue_test(queue: &mut AlertQueue, sound: Option<String>) {
@@ -550,6 +559,37 @@ mod tests {
         assert!(AlertMode::Tray.blinks_tray());
         assert!(AlertMode::Both.shows_popup());
         assert!(AlertMode::Both.blinks_tray());
+    }
+
+    #[test]
+    fn same_label_devices_keep_separate_queue_entries() {
+        let settings = base_settings(20);
+        let mut states = LowNotifyStates::new();
+        let t0 = Instant::now();
+        let statuses = [
+            status("a", "同款鼠标", Some(10), false),
+            status("b", "同款鼠标", Some(12), false),
+        ];
+        let pending = evaluate(&settings, &mut states, &statuses, t0);
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].device_id, "a");
+        assert_eq!(pending[1].device_id, "b");
+
+        let mut queue = AlertQueue::new();
+        assert!(enqueue(&mut queue, pending[0].clone()));
+        assert!(!enqueue(&mut queue, pending[1].clone()));
+        assert_eq!(queue.len(), 2, "same display name must not replace the other");
+    }
+
+    #[test]
+    fn evaluate_prunes_state_for_removed_devices() {
+        let settings = base_settings(20);
+        let mut states = LowNotifyStates::new();
+        let t0 = Instant::now();
+        let _ = evaluate(&settings, &mut states, &[status("a", "鼠标", Some(50), false)], t0);
+        let _ = evaluate(&settings, &mut states, &[status("b", "键盘", Some(50), false)], t0);
+        assert!(!states.contains_key("a"), "removed device state is dropped");
+        assert!(states.contains_key("b"));
     }
 
     #[test]

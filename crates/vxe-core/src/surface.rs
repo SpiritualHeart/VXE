@@ -5,8 +5,8 @@
 //! 由 `vxe-win` 执行。
 
 use crate::ui_logic::metrics::{
-    POPUP_WIDTH, SurfaceScaleKind, alert_size, popup_design_height_for_count, surface_scale,
-    tooltip_height, tooltip_width,
+    POPUP_WIDTH, SurfaceScaleKind, alert_size, minimal_tooltip_height,
+    popup_design_height_for_count, surface_scale, tooltip_height, tooltip_width,
 };
 
 /// 逻辑窗口（前端/事件里使用的名字）。
@@ -16,6 +16,7 @@ pub enum SurfaceId {
     Popup,
     Tooltip,
     Add,
+    Library,
     Inspector,
     Alert,
     Menu,
@@ -24,11 +25,12 @@ pub enum SurfaceId {
 
 impl SurfaceId {
     /// 规格表的完整顺序。
-    pub const ALL: [SurfaceId; 8] = [
+    pub const ALL: [SurfaceId; 9] = [
         SurfaceId::Main,
         SurfaceId::Popup,
         SurfaceId::Tooltip,
         SurfaceId::Add,
+        SurfaceId::Library,
         SurfaceId::Inspector,
         SurfaceId::Alert,
         SurfaceId::Menu,
@@ -42,6 +44,7 @@ impl SurfaceId {
             SurfaceId::Popup => "popup",
             SurfaceId::Tooltip => "tooltip",
             SurfaceId::Add => "add",
+            SurfaceId::Library => "library",
             SurfaceId::Inspector => "inspector",
             SurfaceId::Alert => "alert",
             SurfaceId::Menu => "menu",
@@ -55,6 +58,7 @@ impl SurfaceId {
             SurfaceId::Main => PhysicalSurface::Main,
             SurfaceId::Popup | SurfaceId::Tooltip => PhysicalSurface::Overlay,
             SurfaceId::Add => PhysicalSurface::Add,
+            SurfaceId::Library => PhysicalSurface::Library,
             SurfaceId::Inspector => PhysicalSurface::Inspector,
             SurfaceId::Alert => PhysicalSurface::Alert,
             SurfaceId::Menu => PhysicalSurface::Menu,
@@ -78,6 +82,7 @@ pub enum PhysicalSurface {
     /// 物理标签 `popup`，承载预览与悬停两种模式。
     Overlay,
     Add,
+    Library,
     Inspector,
     Alert,
     Menu,
@@ -85,10 +90,11 @@ pub enum PhysicalSurface {
 }
 
 impl PhysicalSurface {
-    pub const ALL: [PhysicalSurface; 7] = [
+    pub const ALL: [PhysicalSurface; 8] = [
         PhysicalSurface::Main,
         PhysicalSurface::Overlay,
         PhysicalSurface::Add,
+        PhysicalSurface::Library,
         PhysicalSurface::Inspector,
         PhysicalSurface::Alert,
         PhysicalSurface::Menu,
@@ -101,6 +107,7 @@ impl PhysicalSurface {
             PhysicalSurface::Main => "main",
             PhysicalSurface::Overlay => "popup",
             PhysicalSurface::Add => "add",
+            PhysicalSurface::Library => "library",
             PhysicalSurface::Inspector => "inspector",
             PhysicalSurface::Alert => "alert",
             PhysicalSurface::Menu => "menu",
@@ -180,6 +187,8 @@ pub struct SizeInputs {
     pub rows: usize,
     /// 该窗口的原始倍率（`ui_scale` / `popup_scale` …），由 `surface_scale` 夹取。
     pub scale: f64,
+    /// 极简风格：悬停卡用自身的紧凑高度而不是照片/画廊的高度公式。
+    pub minimal: bool,
 }
 
 impl Default for SizeInputs {
@@ -187,13 +196,23 @@ impl Default for SizeInputs {
         Self {
             rows: 0,
             scale: 1.0,
+            minimal: false,
         }
     }
 }
 
 impl SizeInputs {
     pub fn new(rows: usize, scale: f64) -> Self {
-        Self { rows, scale }
+        Self {
+            rows,
+            scale,
+            minimal: false,
+        }
+    }
+
+    pub fn with_minimal(mut self, minimal: bool) -> Self {
+        self.minimal = minimal;
+        self
     }
 }
 
@@ -223,7 +242,12 @@ impl SizeRule {
             }
             SizeRule::TooltipRows => {
                 let scale = surface_scale(SurfaceScaleKind::Tip, Some(inputs.scale));
-                (tooltip_width(scale), tooltip_height(inputs.rows, scale))
+                let height = if inputs.minimal {
+                    minimal_tooltip_height(inputs.rows, scale)
+                } else {
+                    tooltip_height(inputs.rows, scale)
+                };
+                (tooltip_width(scale), height)
             }
             SizeRule::AlertPill => {
                 let scale = surface_scale(SurfaceScaleKind::Alert, Some(inputs.scale));
@@ -316,7 +340,7 @@ impl WindowSpec {
     }
 }
 
-/// 8 个窗口的规格表。
+/// 9 个窗口的规格表。
 pub fn window_spec(id: SurfaceId) -> WindowSpec {
     let physical = id.physical();
     let base = WindowSpec {
@@ -363,6 +387,10 @@ pub fn window_spec(id: SurfaceId) -> WindowSpec {
             size: SizeRule::Fixed { w: 459.0, h: 586.5 },
             ..base
         },
+        SurfaceId::Library => WindowSpec {
+            size: SizeRule::Fixed { w: 860.0, h: 690.0 },
+            ..base
+        },
         SurfaceId::Inspector => WindowSpec {
             size: SizeRule::Fixed { w: 400.0, h: 630.0 },
             anchor: AnchorRule::BesideMain { gap: 12.0 },
@@ -384,7 +412,7 @@ pub fn window_spec(id: SurfaceId) -> WindowSpec {
         SurfaceId::Menu => WindowSpec {
             kind: WindowKind::PopUp,
             taskbar: false,
-            size: SizeRule::Fixed { w: 212.0, h: 170.0 },
+            size: SizeRule::Fixed { w: 100.0, h: 137.0 },
             anchor: AnchorRule::Tray { gap: 2.0 },
             ..base
         },
@@ -458,6 +486,16 @@ mod tests {
                 EnterMotion::Window,
             ),
             (
+                SurfaceId::Library,
+                Normal,
+                true,
+                false,
+                false,
+                Always,
+                Some(5),
+                EnterMotion::Window,
+            ),
+            (
                 SurfaceId::Inspector,
                 Normal,
                 true,
@@ -498,7 +536,7 @@ mod tests {
                 EnterMotion::Window,
             ),
         ];
-        assert_eq!(cases.len(), SurfaceId::ALL.len(), "8 个窗口都要有规格");
+        assert_eq!(cases.len(), SurfaceId::ALL.len(), "9 个窗口都要有规格");
         for (id, kind, taskbar, no_activate, click_through, focus, reap, enter) in cases {
             let spec = window_spec(id);
             assert_eq!(spec.id, id);
@@ -525,6 +563,12 @@ mod tests {
                 "popup",
             ),
             (SurfaceId::Add, PhysicalSurface::Add, "add", "add"),
+            (
+                SurfaceId::Library,
+                PhysicalSurface::Library,
+                "library",
+                "library",
+            ),
             (
                 SurfaceId::Inspector,
                 PhysicalSurface::Inspector,
@@ -567,7 +611,11 @@ mod tests {
             let spec = window_spec(id);
             let normal = matches!(
                 id,
-                SurfaceId::Main | SurfaceId::Add | SurfaceId::Inspector | SurfaceId::Bg
+                SurfaceId::Main
+                    | SurfaceId::Add
+                    | SurfaceId::Library
+                    | SurfaceId::Inspector
+                    | SurfaceId::Bg
             );
             assert_eq!(spec.is_normal(), normal, "{id:?}");
             assert_eq!(spec.is_popup(), !normal, "{id:?}");
@@ -622,7 +670,8 @@ mod tests {
     #[test]
     fn popup_tooltip_alert_sizes_tie_to_metrics() {
         use crate::ui_logic::metrics::{
-            alert_size, popup_design_height_for_count, tooltip_design_height,
+            alert_size, minimal_tooltip_height, popup_design_height_for_count,
+            tooltip_design_height,
         };
         let popup = window_spec(SurfaceId::Popup);
         for rows in 0..=3 {
@@ -652,6 +701,26 @@ mod tests {
         assert_eq!(tooltip_design_height(1), 85.0);
         assert_eq!(tooltip_design_height(6), 297.5);
 
+        let minimal = SizeInputs::new(2, 1.0).with_minimal(true);
+        assert_size(
+            tooltip.resolve_size(minimal),
+            (
+                243.1,
+                crate::ui_logic::metrics::minimal_tooltip_height(2, 1.0),
+            ),
+        );
+        assert_eq!(minimal_tooltip_height(2, 1.0), 110.0);
+        let minimal_scaled = SizeInputs::new(3, 1.5).with_minimal(true);
+        assert_size(
+            tooltip.resolve_size(minimal_scaled),
+            (243.1 * 1.5, minimal_tooltip_height(3, 1.5)),
+        );
+        // 其它窗口不受极简标志影响
+        assert_size(
+            popup.resolve_size(SizeInputs::new(2, 1.0).with_minimal(true)),
+            popup.resolve_size(SizeInputs::new(2, 1.0)),
+        );
+
         let alert = window_spec(SurfaceId::Alert);
         let size = alert_size(1.0);
         assert_size(
@@ -665,8 +734,9 @@ mod tests {
     fn fixed_and_main_sizes() {
         let cases = [
             (SurfaceId::Add, (459.0, 586.5)),
+            (SurfaceId::Library, (860.0, 690.0)),
             (SurfaceId::Inspector, (400.0, 630.0)),
-            (SurfaceId::Menu, (212.0, 170.0)),
+            (SurfaceId::Menu, (100.0, 137.0)),
             (SurfaceId::Bg, (400.0, 630.0)),
         ];
         for (id, want) in cases {

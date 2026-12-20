@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    BoxShadow, Context, Entity, FontWeight, Hsla, IntoElement, Rgba, Subscription, Task, Window,
+    BoxShadow, Context, Div, Entity, FontWeight, Hsla, IntoElement, Rgba, Subscription, Task, Window,
     div, linear_color_stop, linear_gradient, px, svg,
 };
 use serde_json::Value;
@@ -50,6 +50,7 @@ use vxe_ui::primitives::{color_mix, tracked_text_width};
 use vxe_ui::text::{FONT_BODY, TextSpec};
 
 use crate::state::AppState;
+use crate::views::minimal_style::{pal, sync_button_motion};
 use crate::views::window_motion;
 
 // ---------------------------------------------------------------------------
@@ -77,6 +78,7 @@ pub const COLLAPSED_PILL: f32 = BADGE_SIZE;
 /// Badge diameter.
 pub const BADGE_SIZE: f32 = 64.0;
 /// Accent ring around the badge.
+#[cfg(test)]
 pub const BADGE_RING_SIZE: f32 = 72.0;
 /// Accent ring stroke (`2.5px` in the old ring).
 pub const BADGE_RING_STROKE: f32 = 2.5;
@@ -100,18 +102,10 @@ pub const SUBTITLE_LINE: f32 = 18.0;
 /// Title → subtitle gap.
 pub const TEXT_GAP_Y: f32 = 3.0;
 
-/// Right percentage cell width.
-pub const PERCENT_W: f32 = 44.0;
-/// Right percentage font size.
-pub const PERCENT_SIZE: f32 = 16.0;
-/// Right inset of the percentage cell from the capsule edge.
-pub const PILL_RIGHT_INSET: f32 = 14.0;
 /// Text → capsule slack. The pill added `+4px` around an exactly measured
 /// `scrollWidth`; GPUI has no pre-layout measurement, so the estimate gets a
 /// wider 16 px pad to keep CJK + Latin lines from ellipsizing.
 pub const TEXT_SLACK: f32 = 16.0;
-/// Gap between the text block and the percentage cell.
-pub const PERCENT_GAP: f32 = 10.0;
 /// Text block right inset from the capsule edge.
 pub const CONTENT_RIGHT: f32 = 38.0;
 
@@ -265,6 +259,47 @@ pub fn shine_visible(band_left: f32, band_width: f32, pill_width: f32) -> bool {
     band_width > 0.0 && pill_width > 0.0 && band_left + band_width > 0.0 && band_left < pill_width
 }
 
+/// Height of the capsule's silhouette at horizontal offset `x` from its left
+/// edge (same units as `width`/`height`/`radius`). GPUI's `overflow_hidden` is
+/// rectangular only, so the shine strip is column-clipped with this chord to
+/// stay inside the fully rounded capsule ends.
+pub fn pill_chord_height(x: f32, width: f32, height: f32, radius: f32) -> f32 {
+    if !x.is_finite() || !width.is_finite() || !height.is_finite() || !radius.is_finite() {
+        return 0.0;
+    }
+    if width <= 0.0 || height <= 0.0 {
+        return 0.0;
+    }
+    let r = radius.max(0.0).min(width * 0.5).min(height * 0.5);
+    let dx = if x < r {
+        r - x
+    } else if x > width - r {
+        x - (width - r)
+    } else {
+        0.0
+    };
+    if dx <= 0.0 {
+        return height;
+    }
+    if dx >= r {
+        return 0.0;
+    }
+    (2.0 * (r * r - dx * dx).max(0.0).sqrt()).min(height)
+}
+
+/// Triangular horizontal alpha profile of the shine band: 0 at the band edges,
+/// 1 at its centre, 0 outside `0..=band_width`.
+pub fn shine_weight(local: f32, band_width: f32) -> f32 {
+    if !local.is_finite() || !band_width.is_finite() || band_width <= 0.0 {
+        return 0.0;
+    }
+    if local < 0.0 || local > band_width {
+        return 0.0;
+    }
+    let t = local / band_width;
+    if t < 0.5 { t * 2.0 } else { (1.0 - t) * 2.0 }
+}
+
 /// Sample the alert timeline at `elapsed_ms`, clamped to the display window.
 ///
 /// Negative / NaN input resolves to the first frame and values past
@@ -372,6 +407,7 @@ pub fn format_alert(template: &str, fallback: &str, name: &str, level: u8) -> St
 }
 
 /// Right-hand percentage label.
+#[cfg(test)]
 pub fn percent_label(level: u8) -> String {
     format!("{level}%")
 }
@@ -510,8 +546,212 @@ impl NotificationView {
     }
 }
 
+
+impl NotificationView {
+    fn render_minimal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let (theme_id, content, title_template, subtitle_template, alert_scale, position_mode) = {
+            let app = self.state.read(cx);
+            let statuses = app.statuses.clone();
+            let preview =
+                app.scale_preview == Some(SurfaceId::Alert) && !app.alert_position_mode;
+            let payload = if preview {
+                Some(crate::services::alerts::preview_alert(
+                    &statuses,
+                    app.store.notify_level(),
+                ))
+            } else {
+                app.current_alert.clone()
+            };
+            let content = match &payload {
+                Some(payload) => payload_content(payload),
+                None if statuses.is_empty() => {
+                    let sample =
+                        crate::services::alerts::preview_alert(&statuses, app.store.notify_level());
+                    AlertContent {
+                        name: sample.device,
+                        level: sample.battery.min(100),
+                    }
+                }
+                None => alert_content(&statuses),
+            };
+            let text = |key: &str| {
+                app.store
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            (
+                app.theme,
+                content,
+                text("alert_title"),
+                text("alert_subtitle"),
+                app.store.alert_scale() as f32,
+                app.alert_position_mode,
+            )
+        };
+        let pal = pal(theme_id);
+        let metrics = Metrics::surface(SurfaceId::Alert, alert_scale);
+        let title = format_alert(
+            &title_template,
+            TITLE_FALLBACK,
+            &content.name,
+            content.level,
+        );
+        let subtitle = format_alert(
+            &subtitle_template,
+            SUBTITLE_FALLBACK,
+            &content.name,
+            content.level,
+        );
+        let level = content.level.min(100);
+        let fill = (level as f32 / 100.0).clamp(0.0, 1.0);
+
+        let card = div()
+            .flex_none()
+            .w(px(metrics.s(560.0)))
+            .h(px(metrics.s(72.0)))
+            .rounded(px(metrics.s(16.0)))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.line)
+            .flex()
+            .items_center()
+            .gap(px(metrics.s(12.0)))
+            .pl(px(metrics.s(16.0)))
+            .pr(px(metrics.s(16.0)))
+            .font_family(FONT_BODY)
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(metrics.s(40.0)))
+                    .rounded(px(metrics.s(10.0)))
+                    .bg(pal.surface2)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(pal.low)
+                    .child(vxe_ui::icons::line_icon(
+                        vxe_ui::icons::LineIconName::Battery,
+                        metrics.s(21.0),
+                        pal.low,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .font_family(FONT_BODY)
+                            .text_size(px(metrics.s(15.0)))
+                            .line_height(px(metrics.s(19.0)))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(pal.ink)
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .mt(px(metrics.s(4.0)))
+                            .font_family(FONT_BODY)
+                            .text_size(px(metrics.s(12.5)))
+                            .line_height(px(metrics.s(17.0)))
+                            .font_weight(gpui::FontWeight::NORMAL)
+                            .text_color(pal.ink2)
+                            .truncate()
+                            .child(subtitle),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(metrics.s(1.0)))
+                            .child(
+                                div()
+                                    .font_family(vxe_ui::text::FONT_NUM)
+                                    .text_size(px(metrics.s(23.0)))
+                                    .line_height(px(metrics.s(26.0)))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(pal.low)
+                                    .child(format!("{level}")),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_BODY)
+                                    .text_size(px(metrics.s(12.0)))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(pal.low)
+                                    .child("%"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt(px(metrics.s(8.0)))
+                            .w(px(metrics.s(84.0)))
+                            .h(px(metrics.s(4.0)))
+                            .rounded(px(metrics.s(2.0)))
+                            .bg(pal.surface2)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(fill))
+                                    .rounded(px(metrics.s(2.0)))
+                                    .bg(pal.low),
+                            ),
+                    ),
+            );
+
+        let mut root = div().size_full().flex().items_center().justify_center();
+        if position_mode {
+            if !self.position_mode_last {
+                self.position_mode_last = true;
+                let focus = self.focus.clone();
+                window.defer(cx, move |window, cx| focus.focus(window, cx));
+            }
+            let focus = self.focus.clone();
+            root = root.track_focus(&focus).on_key_down(|event, _, cx| {
+                let step = if event.keystroke.modifiers.shift { 10 } else { 1 };
+                let action = match event.keystroke.key.as_str() {
+                    "left" => Some(crate::state::AppAction::AlertPositionMove(-step, 0)),
+                    "right" => Some(crate::state::AppAction::AlertPositionMove(step, 0)),
+                    "up" => Some(crate::state::AppAction::AlertPositionMove(0, -step)),
+                    "down" => Some(crate::state::AppAction::AlertPositionMove(0, step)),
+                    "enter" => Some(crate::state::AppAction::AlertPositionCommit),
+                    "escape" => Some(crate::state::AppAction::AlertPositionCancel),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    cx.stop_propagation();
+                    crate::state::send_global_action(action);
+                }
+            });
+        }
+        root.child(card)
+    }
+}
+
 impl Render for NotificationView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let minimal = {
+            let app = self.state.read(cx);
+            let minimal = crate::views::minimal_style::is_minimal(&app.store);
+            sync_button_motion(minimal);
+            minimal
+        };
+        if minimal {
+            return self.render_minimal(window, cx);
+        }
         if self.timeline_started.is_none() {
             // The shell draws the first frame off-screen and only then moves the
             // capsule into place; start the entry pop on the first on-screen
@@ -667,7 +907,6 @@ impl Render for NotificationView {
         let glow_t = GLOW_TOP + (GLOW_SIZE - glow_size) * 0.5;
 
         let shine_band = (-SHINE_W + frame.shine_offset(width)) * scale;
-        let shine_half = SHINE_W * scale * 0.5;
         let shine_alpha = if shine_visible(shine_band, SHINE_W * scale, visual_w) {
             SHINE_ALPHA * frame.pill_opacity
         } else {
@@ -684,31 +923,33 @@ impl Render for NotificationView {
         ];
 
         let shine = (shine_alpha > 0.0).then(|| {
-            div()
-                .absolute()
-                .flex()
-                .left(px(metrics.s(shine_band)))
-                .top_0()
-                .child(
-                    div()
-                        .w(px(metrics.s(shine_half)))
-                        .h(px(metrics.s(PILL_H * scale)))
-                        .bg(linear_gradient(
-                            90.0,
-                            linear_color_stop(gpui::white().opacity(0.0), 0.0),
-                            linear_color_stop(gpui::white().opacity(shine_alpha), 1.0),
-                        )),
-                )
-                .child(
-                    div()
-                        .w(px(metrics.s(shine_half)))
-                        .h(px(metrics.s(PILL_H * scale)))
-                        .bg(linear_gradient(
-                            90.0,
-                            linear_color_stop(gpui::white().opacity(shine_alpha), 0.0),
-                            linear_color_stop(gpui::white().opacity(0.0), 1.0),
-                        )),
-                )
+            // 端头是整圆：按胶囊弦高逐列裁切扫光带（2 单位一列，透明度步进不可见），
+            // 否则整高竖带会在两端圆角外露出矩形直角。
+            let band = div().absolute().top_0().left_0();
+            let band_w = SHINE_W * scale;
+            let column = 2.0_f32;
+            let mut columns = Vec::new();
+            let mut x = 0.0_f32;
+            while x < visual_w {
+                let seg_w = column.min(visual_w - x);
+                let center = x + seg_w * 0.5;
+                let alpha = shine_alpha * shine_weight(center - shine_band, band_w);
+                let chord = pill_chord_height(center, visual_w, visual_h, radius);
+                if alpha > 0.001 && chord > 0.25 {
+                    columns.push(
+                        div()
+                            .absolute()
+                            .left(px(metrics.s(x)))
+                            .top(px(metrics.s((visual_h - chord) * 0.5)))
+                            .w(px(metrics.s(seg_w)))
+                            .h(px(metrics.s(chord)))
+                            .bg(Hsla::from(gpui::white()).opacity(alpha))
+                            .into_any_element(),
+                    );
+                }
+                x += column;
+            }
+            band.children(columns)
         });
 
         if position_mode && !self.position_mode_last {
@@ -1079,6 +1320,28 @@ mod tests {
         assert!(!shine_visible(64.0, SHINE_W, 64.0));
         assert!(shine_visible(63.0, SHINE_W, 64.0));
         assert!(!shine_visible(f32::NAN, SHINE_W, 64.0));
+
+        // Capsule chord: full height on the straight section, 0 at the round ends,
+        // symmetric between both caps; invalid dimensions collapse to 0.
+        assert_eq!(pill_chord_height(32.0, 300.0, 64.0, 32.0), 64.0);
+        assert_eq!(pill_chord_height(0.0, 300.0, 64.0, 32.0), 0.0);
+        assert_eq!(pill_chord_height(300.0, 300.0, 64.0, 32.0), 0.0);
+        let quarter = pill_chord_height(16.0, 300.0, 64.0, 32.0);
+        assert!((quarter - 2.0 * (32.0_f32 * 32.0 - 16.0 * 16.0).sqrt()).abs() < 0.01);
+        assert!((pill_chord_height(284.0, 300.0, 64.0, 32.0) - quarter).abs() < 0.01);
+        // Non-capsule radius keeps the middle at full height too.
+        assert_eq!(pill_chord_height(50.0, 300.0, 64.0, 16.0), 64.0);
+        assert_eq!(pill_chord_height(f32::NAN, 300.0, 64.0, 32.0), 0.0);
+
+        // Shine weight: triangle peaking at the band centre, 0 outside the band.
+        assert_eq!(shine_weight(0.0, 56.0), 0.0);
+        assert_eq!(shine_weight(56.0, 56.0), 0.0);
+        assert!((shine_weight(28.0, 56.0) - 1.0).abs() < 0.001);
+        assert!((shine_weight(14.0, 56.0) - 0.5).abs() < 0.001);
+        assert!((shine_weight(42.0, 56.0) - 0.5).abs() < 0.001);
+        assert_eq!(shine_weight(-1.0, 56.0), 0.0);
+        assert_eq!(shine_weight(57.0, 56.0), 0.0);
+        assert_eq!(shine_weight(28.0, 0.0), 0.0);
 
         // Frame travel starts under the collapsed capsule and leaves the target.
         let start = frame_at(620.0);

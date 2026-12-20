@@ -14,13 +14,12 @@ use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use serde_json::{Map, Value, json};
 
 pub const CONFIG_NAME: &str = "config.json";
-
-const DEFAULT_PHOTO_COLS: u8 = 3;
 
 /// 强调色顺序：新设备按 index 取色，与 `theme.PALETTE` 一致。
 pub const PALETTE: [&str; 6] = ["blue", "red", "green", "purple", "amber", "cyan"];
@@ -35,7 +34,7 @@ pub static DEFAULTS: LazyLock<Map<String, Value>> = LazyLock::new(|| {
     let defaults = json!({
         "autostart": false,
         "refresh_seconds": 120,
-        "config_rev": 2,
+        "config_rev": 3,
         "hover_delay": 0.3,
         "good_level": 80,
         "warn_level": 20,
@@ -50,7 +49,7 @@ pub static DEFAULTS: LazyLock<Map<String, Value>> = LazyLock::new(|| {
         "split_scales": true,
         "indicator_style": "ring",
         "summary_gallery": true,
-        "photo_cols": DEFAULT_PHOTO_COLS,
+        "ui_style": "gallery",
         "sidebar_collapsed": true,
         "display_summary": "all",
         "display_devices": "all",
@@ -85,8 +84,12 @@ pub static DEFAULTS: LazyLock<Map<String, Value>> = LazyLock::new(|| {
         "hotkey_enabled": false,
         "hotkey": "ctrl+alt+d",
         "last_levels": {},
+        // 用户拖动过的窗口逻辑客户区尺寸（见 Store::window_size）；恢复默认设置会清空。
+        "window_sizes": {},
         // 出厂设备列表为空：设备由用户自己添加，不预置任何硬件。
         "devices": [],
+        // 删过的设备硬件键（自动添加跳过）；恢复默认设置清空。
+        "removed_devices": [],
     });
     match defaults {
         Value::Object(map) => map,
@@ -125,29 +128,6 @@ pub enum StoreError {
     DeviceNotObject,
     #[error("该设备已在列表中")]
     DuplicateDevice,
-}
-
-/// 界面明暗（`ui_theme`）。大小写敏感比较，只有 `"light"` 算亮色。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum UiTheme {
-    #[default]
-    Dark,
-    Light,
-}
-
-impl UiTheme {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Dark => "dark",
-            Self::Light => "light",
-        }
-    }
-}
-
-impl std::fmt::Display for UiTheme {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
 }
 
 /// 主题来源（`theme_mode`）。大小写不敏感，非法值当 `manual`。
@@ -221,6 +201,9 @@ pub struct Store {
     path: PathBuf,
     data: Map<String, Value>,
     load_error: Option<StoreError>,
+    /// Bumped on every persisted or in-memory change; deferred snapshots carry
+    /// the value they were taken at and skip writing once it moves on.
+    revision: Arc<AtomicU64>,
 }
 
 impl Store {
@@ -237,6 +220,7 @@ impl Store {
             path: path.into(),
             data: DEFAULTS.clone(),
             load_error: None,
+            revision: Arc::new(AtomicU64::new(0)),
         };
         if store.read() {
             // 设备归一化的回写：失败只记录，不拦住启动。
@@ -274,11 +258,27 @@ impl Store {
     /// In-memory only; the caller persists later (e.g. off the UI thread).
     pub fn set_no_save(&mut self, key: &str, value: Value) {
         self.data.insert(key.to_owned(), value);
+        self.bump();
     }
 
-    /// Path + serialized config for a deferred (background) atomic write.
-    pub fn snapshot(&self) -> Result<(PathBuf, String), StoreError> {
-        Ok((self.path.clone(), self.serialize()?))
+    /// Monotonic change counter shared with in-flight deferred snapshots.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    fn bump(&self) {
+        self.revision.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Path + serialized config + revision token for a deferred (background)
+    /// atomic write.
+    pub fn snapshot(&self) -> Result<Snapshot, StoreError> {
+        Ok(Snapshot {
+            path: self.path.clone(),
+            text: self.serialize()?,
+            revision: self.revision(),
+            current: Arc::clone(&self.revision),
+        })
     }
 
     pub fn serialize(&self) -> Result<String, StoreError> {
@@ -287,21 +287,8 @@ impl Store {
 
     /// Atomic tmp+rename write of a pre-serialized snapshot; safe off the UI thread.
     pub fn write_snapshot(path: &Path, text: &str) -> Result<(), StoreError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|source| StoreError::Write {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-        let tmp = with_tmp_suffix(path);
-        fs::write(&tmp, text.as_bytes()).map_err(|source| StoreError::Write {
-            path: tmp.clone(),
-            source,
-        })?;
-        fs::rename(&tmp, path).map_err(|source| StoreError::Write {
-            path: path.to_path_buf(),
-            source,
-        })
+        let _guard = lock_writes();
+        write_atomic(path, text)
     }
 
     /// 恢复出厂设置并落盘，保留设备列表。
@@ -320,12 +307,16 @@ impl Store {
         Ok(())
     }
 
-    /// 先写 `config.json.tmp` 再 rename，崩溃不会留下半截配置。
+    /// 先写同目录唯一 tmp 再 rename，崩溃不会留下半截配置。
     ///
-    /// serde_json 不转义非 ASCII（没有开关）。
+    /// serde_json 不转义非 ASCII（没有开关）。所有写盘共用一把文件锁，
+    /// 与后台延迟写串行化。
     pub fn save(&self) -> Result<(), StoreError> {
         let text = self.serialize()?;
-        Self::write_snapshot(&self.path, &text)
+        let _guard = lock_writes();
+        write_atomic(&self.path, &text)?;
+        self.bump();
+        Ok(())
     }
 
     // ---------- 夹取 getter（UI 只从这里取值） ----------
@@ -348,13 +339,48 @@ impl Store {
         }
     }
 
-    /// Photo-grid columns; only the saved integers 2 and 3 are supported.
-    pub fn photo_cols(&self) -> u8 {
-        match self.get("photo_cols").and_then(Value::as_u64) {
-            Some(3) => 3,
-            Some(2) => 2,
-            _ => DEFAULT_PHOTO_COLS,
+    /// 某个窗口保存的逻辑客户区尺寸（`window_sizes[key] = [w, h]`）。
+    /// 缺键、非数组、非数字、非有限值或越界值一律当作没有保存过。
+    pub fn window_size(&self, key: &str) -> Option<(f64, f64)> {
+        let pair = self
+            .get("window_sizes")
+            .and_then(Value::as_object)
+            .and_then(|sizes| sizes.get(key))
+            .and_then(Value::as_array)?;
+        if pair.len() != 2 {
+            return None;
         }
+        let width = pair[0].as_f64()?;
+        let height = pair[1].as_f64()?;
+        let valid = |value: f64| value.is_finite() && (1.0..=10_000.0).contains(&value);
+        (valid(width) && valid(height)).then_some((width, height))
+    }
+
+    /// 写入或清除一个窗口尺寸并落盘；返回 `window_sizes` 是否改变。
+    pub fn set_window_size(&mut self, key: &str, size: Option<(f64, f64)>) -> Result<bool, StoreError> {
+        let mut sizes = self
+            .get("window_sizes")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let previous = sizes.clone();
+        match size {
+            Some((width, height)) => {
+                let round = |value: f64| (value * 100.0).round() / 100.0;
+                sizes.insert(
+                    key.to_owned(),
+                    json!([round(width), round(height)]),
+                );
+            }
+            None => {
+                sizes.remove(key);
+            }
+        }
+        if sizes == previous {
+            return Ok(false);
+        }
+        self.set("window_sizes", Value::Object(sizes))?;
+        Ok(true)
     }
 
     pub fn alert_scale(&self) -> f64 {
@@ -500,10 +526,10 @@ impl Store {
         Some((to_i32(try_int(&items[0])?), to_i32(try_int(&items[1])?)))
     }
 
-    pub fn ui_theme(&self) -> UiTheme {
+    pub fn ui_theme(&self) -> crate::theme_schedule::ThemeId {
         match self.get("ui_theme") {
-            Some(Value::String(value)) if value == "light" => UiTheme::Light,
-            _ => UiTheme::Dark,
+            Some(Value::String(value)) if value == "light" => crate::theme_schedule::ThemeId::Light,
+            _ => crate::theme_schedule::ThemeId::Dark,
         }
     }
 
@@ -684,13 +710,17 @@ impl Store {
             .unwrap_or_default()
     }
 
-    /// 记入墓碑（幂等）。
+    /// 记入墓碑（幂等，只保留最近 256 条）。
     pub fn mark_removed(&mut self, key: &str) -> Result<(), StoreError> {
         let mut list = self.removed_devices();
         if list.iter().any(|item| item == key) {
             return Ok(());
         }
         list.push(key.to_owned());
+        if list.len() > 256 {
+            let overflow = list.len() - 256;
+            list.drain(..overflow);
+        }
         self.data
             .insert("removed_devices".to_owned(), Value::from(list));
         self.save()
@@ -748,6 +778,13 @@ impl Store {
         int(self.get(key), default)
     }
 
+    /// Rename an unreadable config to `config.json.bak` before defaults replace it.
+    fn backup_corrupt_file(&self) -> bool {
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(".bak");
+        fs::rename(&self.path, PathBuf::from(name)).is_ok()
+    }
+
     /// 合并文件内容并归一化设备；返回是否需要回写。
     fn read(&mut self) -> bool {
         let mut changed = false;
@@ -763,15 +800,15 @@ impl Store {
                     self.load_error = Some(StoreError::NotObject {
                         path: self.path.clone(),
                     });
-                    // 损坏文件要被默认值覆盖，不能等归一化「有变化」才回写。
-                    changed = true;
+                    // 坏文件先改名备份再写默认值；备份失败就不覆盖原文件。
+                    changed = self.backup_corrupt_file();
                 }
                 Err(source) => {
                     self.load_error = Some(StoreError::Parse {
                         path: self.path.clone(),
                         source,
                     });
-                    changed = true;
+                    changed = self.backup_corrupt_file();
                 }
             },
             // 文件不存在 = 需要落盘：不能只靠「归一化有无变化」判断，
@@ -797,6 +834,24 @@ impl Store {
                 self.data.insert("refresh_seconds".to_owned(), Value::from(120));
             }
             self.data.insert("config_rev".to_owned(), Value::from(2));
+            changed = true;
+        }
+        // 一次性迁移：旧版本会把胶囊流转的并集画布尺寸写进编辑器窗口尺寸
+        // （add / inspector / bg）。这些值不可信，清掉后由真实拖拽重新记录；
+        // 主窗尺寸不受影响。
+        if rev < 3 {
+            if let Some(Value::Object(sizes)) = self.data.get("window_sizes").cloned() {
+                let mut cleaned = sizes;
+                let before = cleaned.len();
+                for key in ["add", "inspector", "bg"] {
+                    cleaned.remove(key);
+                }
+                if cleaned.len() != before {
+                    self.data
+                        .insert("window_sizes".to_owned(), Value::Object(cleaned));
+                }
+            }
+            self.data.insert("config_rev".to_owned(), Value::from(3));
             changed = true;
         }
 
@@ -1053,10 +1108,65 @@ fn to_i32(value: i64) -> i32 {
     value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn lock_writes() -> std::sync::MutexGuard<'static, ()> {
+    WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn with_tmp_suffix(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(".tmp");
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
     PathBuf::from(name)
+}
+
+/// Atomic write with a per-call tmp name. Callers must hold [`WRITE_LOCK`].
+fn write_atomic(path: &Path, text: &str) -> Result<(), StoreError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|source| StoreError::Write {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let tmp = with_tmp_suffix(path);
+    if let Err(source) = fs::write(&tmp, text.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(StoreError::Write { path: tmp, source });
+    }
+    if let Err(source) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(StoreError::Write {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+/// A serialized config snapshot for a deferred write. [`Snapshot::write_if_current`]
+/// skips the write when a newer change landed after the snapshot was taken.
+#[derive(Debug)]
+pub struct Snapshot {
+    pub path: PathBuf,
+    pub text: String,
+    revision: u64,
+    current: Arc<AtomicU64>,
+}
+
+impl Snapshot {
+    /// Returns `Ok(false)` (and writes nothing) when the snapshot is stale.
+    pub fn write_if_current(&self) -> Result<bool, StoreError> {
+        let _guard = lock_writes();
+        if self.current.load(Ordering::SeqCst) != self.revision {
+            return Ok(false);
+        }
+        write_atomic(&self.path, &self.text)?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -1082,8 +1192,8 @@ mod tests {
         assert_eq!(store.get("display_summary"), Some(&json!("all")));
         assert_eq!(store.get("display_devices"), Some(&json!("all")));
         assert_eq!(store.alert_mode(), "both");
-        assert_eq!(store.get("photo_cols"), Some(&json!(3)));
         assert_eq!(store.get("summary_gallery"), Some(&json!(true)));
+        assert_eq!(store.get("ui_style"), Some(&json!("gallery")));
         assert_eq!(store.get("devices"), Some(&json!([])));
 
         let saved: Map<String, Value> = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1111,23 +1221,6 @@ mod tests {
     }
 
     #[test]
-    fn photo_columns_preserve_valid_settings_and_reset_to_three() {
-        let path = temp_config("photo-columns");
-        for (saved, expected) in [(json!(2), 2), (json!(3), 3), (json!("3"), 3), (json!(4), 3)] {
-            let config = json!({"photo_cols": saved}).to_string();
-            fs::write(&path, &config).unwrap();
-            let store = Store::load_at(&path);
-            assert_eq!(store.photo_cols(), expected, "saved config: {config}");
-            assert_eq!(fs::read_to_string(&path).unwrap(), config);
-        }
-        let mut store = Store::load_at(&path);
-        store.set("photo_cols", json!(2)).unwrap();
-        store.reset_keep_devices().unwrap();
-        assert_eq!(Store::load_at(&path).get("photo_cols"), Some(&json!(3)));
-        fs::remove_dir_all(path.parent().unwrap()).unwrap();
-    }
-
-    #[test]
     fn background_offsets_preserve_legacy_framing_and_keep_saved_pixels_fixed() {
         let path = temp_config("background-offsets");
         fs::write(&path, r#"{"bg_dx":25,"bg_dy":-50}"#).unwrap();
@@ -1140,6 +1233,84 @@ mod tests {
         assert_eq!(store.background_offsets((1040.0, 720.0)), (1200.0, -1700.0));
         store.reset_keep_devices().unwrap();
         assert_eq!(store.background_offsets(extent), (0.0, 0.0));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn window_sizes_round_trip_validate_and_reset() {
+        let path = temp_config("window-sizes");
+        let store = Store::load_at(&path);
+        assert_eq!(store.get("window_sizes"), Some(&json!({})));
+        assert_eq!(store.window_size("main"), None);
+
+        for (saved, expected) in [
+            (json!([900, 620]), Some((900.0, 620.0))),
+            (json!([900.0, 620.5]), Some((900.0, 620.5))),
+            (json!([900]), None),
+            (json!([0, 620]), None),
+            (json!([900, -1]), None),
+            (json!(["900", 620]), None),
+            (json!({"w": 900, "h": 620}), None),
+            (json!([900, 20000]), None),
+            (json!(900), None),
+        ] {
+            let store = Store::load_at(&path);
+            let mut custom = store.data().clone();
+            custom.insert("window_sizes".into(), json!({"main": saved.clone(), "add": [520, 700]}));
+            fs::write(&path, serde_json::to_string(&custom).unwrap()).unwrap();
+            let store = Store::load_at(&path);
+            assert_eq!(store.window_size("main"), expected, "{saved}");
+            assert_eq!(store.window_size("add"), Some((520.0, 700.0)), "{saved}");
+        }
+
+        let mut store = Store::load_at(&path);
+        assert_eq!(store.get("window_sizes"), Some(&json!({"main": 900, "add": [520, 700]})));
+        assert!(store.set_window_size("main", Some((901.234, 620.0))).unwrap());
+        assert_eq!(store.window_size("main"), Some((901.23, 620.0)));
+        assert_eq!(
+            Store::load_at(&path).window_size("main"),
+            Some((901.23, 620.0)),
+            "set persists to disk"
+        );
+        assert!(!store.set_window_size("main", Some((901.234, 620.0))).unwrap());
+        assert!(store.set_window_size("main", None).unwrap());
+        assert_eq!(store.window_size("main"), None);
+        assert_eq!(store.window_size("add"), Some((520.0, 700.0)), "other keys kept");
+
+        store.set_window_size("bg", Some((420.0, 680.0))).unwrap();
+        store.reset_keep_devices().unwrap();
+        assert_eq!(store.get("window_sizes"), Some(&json!({})));
+        assert_eq!(store.window_size("add"), None);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn legacy_window_sizes_drop_editor_keys_once_keeping_main() {
+        let path = temp_config("window-sizes-migrate");
+        let legacy = json!({
+            "config_rev": 2,
+            "ui_style": "minimal",
+            "window_sizes": {
+                "main": [900, 620],
+                "add": [1200, 900],
+                "inspector": [1100, 800],
+                "bg": [1300, 900]
+            }
+        });
+        fs::write(&path, legacy.to_string()).unwrap();
+        let mut store = Store::load_at(&path);
+        assert_eq!(store.window_size("main"), Some((900.0, 620.0)));
+        assert_eq!(store.window_size("add"), None);
+        assert_eq!(store.window_size("inspector"), None);
+        assert_eq!(store.window_size("bg"), None);
+        let persisted: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(persisted["config_rev"], json!(3));
+        assert_eq!(persisted["window_sizes"], json!({"main": [900, 620]}));
+        // Sizes dragged after the migration survive reloads (migration runs once).
+        store.set_window_size("bg", Some((420.0, 680.0))).unwrap();
+        let reloaded = Store::load_at(&path);
+        assert_eq!(reloaded.window_size("bg"), Some((420.0, 680.0)));
+        assert_eq!(reloaded.window_size("main"), Some((900.0, 620.0)));
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -1159,6 +1330,114 @@ mod tests {
         store.remove_device("a").unwrap();
 
         assert_eq!(store.tray_level_device(), "b");
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn corrupt_config_is_backed_up_before_defaults_replace_it() {
+        let path = temp_config("corrupt-backup");
+        let bad = r#"{ "devices": [ { "id": "a" } ], "#;
+        fs::write(&path, bad).unwrap();
+
+        let store = Store::load_at(&path);
+
+        assert!(store.load_error.is_some());
+        let bak = path.parent().unwrap().join("config.json.bak");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), bad);
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["devices"], json!([]));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn non_object_config_is_backed_up_too() {
+        let path = temp_config("not-object-backup");
+        let bad = "[1, 2, 3]";
+        fs::write(&path, bad).unwrap();
+
+        let store = Store::load_at(&path);
+
+        assert!(matches!(store.load_error, Some(StoreError::NotObject { .. })));
+        let bak = path.parent().unwrap().join("config.json.bak");
+        assert_eq!(fs::read_to_string(&bak).unwrap(), bad);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn stale_deferred_snapshot_is_dropped_after_set() {
+        let path = temp_config("snapshot-stale");
+        let mut store = Store::load_at(&path);
+        store.set_no_save("ui_theme", json!("dark"));
+        let stale = store.snapshot().unwrap();
+        store.set("warn_level", json!(15)).unwrap();
+
+        assert!(!stale.write_if_current().unwrap());
+        let on_disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["warn_level"], json!(15));
+        assert_eq!(on_disk["ui_theme"], json!("dark"));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn concurrent_deferred_writes_serialize_and_last_snapshot_wins() {
+        let path = temp_config("snapshot-concurrent");
+        let mut store = Store::load_at(&path);
+        let mut handles = Vec::new();
+        let mut last_text = String::new();
+        for i in 0..8 {
+            store.set_no_save("ui_theme", json!(format!("t{i}")));
+            let snap = store.snapshot().unwrap();
+            last_text = snap.text.clone();
+            handles.push(std::thread::spawn(move || snap.write_if_current().unwrap()));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), last_text);
+        let on_disk: Value = serde_json::from_str(&last_text).unwrap();
+        assert_eq!(on_disk["ui_theme"], json!("t7"));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn parallel_write_snapshot_never_tears_or_leaves_tmp_files() {
+        let path = temp_config("snapshot-parallel-raw");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                let text = json!({"n": i, "pad": "x".repeat(1024)}).to_string();
+                std::thread::spawn(move || Store::write_snapshot(&path, &text).unwrap())
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert!(parsed["n"].is_u64());
+        let leftovers = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn removed_devices_stay_bounded_and_reset_clears_them() {
+        let path = temp_config("removed-cap");
+        let mut store = Store::load_at(&path);
+        for index in 0..300 {
+            store.mark_removed(&format!("373B:10C9:dev{index}")).unwrap();
+        }
+        let list = store.removed_devices();
+        assert_eq!(list.len(), 256);
+        assert!(list.contains(&"373B:10C9:dev299".to_owned()));
+        assert!(!list.contains(&"373B:10C9:dev0".to_owned()));
+
+        store.reset_keep_devices().unwrap();
+        assert!(store.removed_devices().is_empty());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

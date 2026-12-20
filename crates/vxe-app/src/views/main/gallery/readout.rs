@@ -1,7 +1,8 @@
 use super::super::{
     BatteryStatus, Div, FONT_BODY, FONT_NUM, FontWeight, Hsla, LineIconName, Metrics,
-    RingGaugeSpec, Snapshot, TextSpec, Theme, Tokens, band_rgba, card_display, div, line_icon,
-    logic, photo_band_rgba, px, ring_gauge, summary_figures_for, text_el, to_display,
+    RingGaugeSpec, Snapshot, TextSpec, Theme, Tokens, band_rgba, bump_lift, bumped_pct_color,
+    card_display, div, line_icon, logic, photo_band_rgba, px, ring_gauge, summary_figures_for,
+    text_el, to_display,
 };
 use super::motion::{ease, slots};
 use gpui::prelude::*;
@@ -132,6 +133,8 @@ pub(super) fn render(
     let muted: Hsla = tokens.ink2().into();
     let tone: Hsla = band_rgba(stats.avg_level(), snap, tokens).into();
     let track: Hsla = tokens.color("track").into();
+    let bump_w = snap.refresh_fx.bump_weight();
+    let num_color = bumped_pct_color(ink, tokens.accent().into(), bump_w);
     let label = |s: String, size| {
         text_el(
             s,
@@ -143,8 +146,10 @@ pub(super) fn render(
         text_el(
             s,
             TextSpec::new(FONT_NUM, size, FontWeight::EXTRA_BOLD).scaled(m),
-            ink,
+            num_color,
         )
+        .relative()
+        .top(p(bump_lift(bump_w)))
     };
     let dot = |color: gpui::Rgba| div().flex_none().size(p(9.)).rounded_full().bg(color);
     let line = || {

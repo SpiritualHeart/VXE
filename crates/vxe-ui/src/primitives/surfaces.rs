@@ -86,8 +86,6 @@ pub const BAR_WIDTH: f32 = 120.0;
 pub const BAR_HEIGHT: f32 = 4.5;
 /// Default battery bar radius.
 pub const BAR_RADIUS: f32 = 2.25;
-/// Tooltip row bar geometry (209.1 × 3.825, radius 1.912 in the old component).
-pub const ROW_BAR_WIDTH: f32 = 209.1;
 /// Tooltip row bar height.
 pub const ROW_BAR_HEIGHT: f32 = 3.825;
 /// Tooltip row bar radius.
@@ -117,8 +115,8 @@ const ORB_BOLT_SVG: &str = concat!(
 
 /// Linear channel mix, matching CSS `color-mix(in srgb, a weight_a%, b)`.
 ///
-/// Alpha is mixed the same way so a translucent hairline can be written over a
-/// translucent tint without losing the intended coverage.
+/// CSS mixes gamma-encoded channels with premultiplied alpha (same rule as
+/// `tokens::mix`), so a translucent colour doesn't wash out the opaque one.
 pub fn color_mix(a: Hsla, b: Hsla, weight_a: f32) -> Hsla {
     let weight = if weight_a.is_finite() {
         weight_a.clamp(0.0, 1.0)
@@ -126,11 +124,15 @@ pub fn color_mix(a: Hsla, b: Hsla, weight_a: f32) -> Hsla {
         0.0
     };
     let (a, b) = (rgba_of(a), rgba_of(b));
+    let alpha = a.a * weight + b.a * (1.0 - weight);
+    if alpha <= f32::EPSILON {
+        return gpui::Rgba::default().into();
+    }
     gpui::Rgba {
-        r: a.r * weight + b.r * (1.0 - weight),
-        g: a.g * weight + b.g * (1.0 - weight),
-        b: a.b * weight + b.b * (1.0 - weight),
-        a: a.a * weight + b.a * (1.0 - weight),
+        r: (a.r * a.a * weight + b.r * b.a * (1.0 - weight)) / alpha,
+        g: (a.g * a.a * weight + b.g * b.a * (1.0 - weight)) / alpha,
+        b: (a.b * a.a * weight + b.b * b.a * (1.0 - weight)) / alpha,
+        a: alpha,
     }
     .into()
 }

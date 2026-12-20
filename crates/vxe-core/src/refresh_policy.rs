@@ -124,6 +124,9 @@ pub struct AlertPayload {
     pub device: String,
     pub battery: u8,
     pub color: Option<String>,
+    /// 稳定设备 id；队列按它合并同名设备。旧载荷缺省为空。
+    #[serde(default)]
+    pub device_id: String,
 }
 
 impl AlertPayload {
@@ -132,7 +135,14 @@ impl AlertPayload {
             device: device.into(),
             battery,
             color,
+            device_id: String::new(),
         }
+    }
+
+    /// Same payload tagged with the device id for queue merging.
+    pub fn with_device_id(mut self, device_id: impl Into<String>) -> Self {
+        self.device_id = device_id.into();
+        self
     }
 
     /// 转成队列/事件使用的 JSON 值；结构体序列化不会失败，兜底 `Null`。
@@ -149,6 +159,7 @@ pub fn sample_alert(first_label: Option<&str>, notify_level: i32) -> AlertPayloa
         device: first_label.unwrap_or("示例设备").to_string(),
         battery: (notify_level - 5).clamp(5, 99) as u8,
         color: None,
+        device_id: String::new(),
     }
 }
 
@@ -171,35 +182,37 @@ impl<'a> TrayLevelSource<'a> {
     }
 }
 
-/// 展示电量：实时读数优先，休眠/掉线退回上次读数（`tray.rs:display_level`）。
+/// 展示电量：实时读数优先，休眠/掉线退回上次读数；规则与
+/// [`crate::ui_logic::stats::level_of`] 共用同一份实现。
 fn display_level(status: &DeviceStatus) -> Option<u8> {
-    if status.state == BatteryState::Ok && status.level.is_some() {
-        status.level
-    } else {
-        status.last
-    }
+    let view = crate::ui_logic::stats::DeviceStatus {
+        state: Some(match status.state {
+            BatteryState::Ok => crate::ui_logic::stats::BatteryState::Ok,
+            BatteryState::Sleep => crate::ui_logic::stats::BatteryState::Sleep,
+            BatteryState::Absent => crate::ui_logic::stats::BatteryState::Absent,
+            BatteryState::Error => crate::ui_logic::stats::BatteryState::Error,
+        }),
+        level: status.level.map(f64::from),
+        last: status.last.map(f64::from),
+        ..Default::default()
+    };
+    let level = crate::ui_logic::stats::level_of(&view).level?;
+    Some(level.round().clamp(0.0, 100.0) as u8)
 }
 
-/// 所有设备展示电量的平均值；整数 half-even（.5 取偶），与前端 `stats` 一致。
+/// 所有设备展示电量的平均值；half-even（.5 取偶），与前端 `stats` 共用取整规则。
 pub fn average_level(statuses: &[DeviceStatus]) -> Option<u8> {
     let levels = statuses
         .iter()
         .filter_map(display_level)
-        .map(i32::from)
+        .map(f64::from)
         .collect::<Vec<_>>();
     if levels.is_empty() {
         return None;
     }
-    let count = levels.len() as i32;
-    let sum: i32 = levels.iter().sum();
-    let quotient = sum / count;
-    let remainder = sum % count;
-    let rounded = if remainder * 2 > count || (remainder * 2 == count && quotient % 2 != 0) {
-        quotient + 1
-    } else {
-        quotient
-    };
-    Some(rounded.clamp(0, 100) as u8)
+    let mean = levels.iter().sum::<f64>() / levels.len() as f64;
+    let rounded = crate::ui_logic::stats::round_half_even(mean);
+    Some(rounded.clamp(0.0, 100.0) as u8)
 }
 
 /// 所有设备展示电量里的最低值；没有任何读数时 `None`。
@@ -220,37 +233,6 @@ pub fn level_for_source(source: TrayLevelSource<'_>, statuses: &[DeviceStatus]) 
         TrayLevelSource::Min => min_level(statuses),
         TrayLevelSource::Average => average_level(statuses),
     }
-}
-
-/// 托盘悬停提示文本（旧 `refresh.rs:474-500`）。
-///
-/// 空列表固定 `VXE`；多台用全角竖线 ` ｜ ` 连接；设备名只取首个空格前的部分。
-pub fn tip_text(statuses: &[DeviceStatus]) -> String {
-    if statuses.is_empty() {
-        return "VXE".to_string();
-    }
-    statuses
-        .iter()
-        .map(|status| {
-            let short = status.label.split(' ').next().unwrap_or(&status.id);
-            match (status.state, status.level) {
-                (BatteryState::Ok, Some(level)) => {
-                    let tail = if status.charging { " 充电中" } else { "" };
-                    format!("{short} {level}%{tail}")
-                }
-                (_, _)
-                    if status.charging
-                        && matches!(status.state, BatteryState::Ok | BatteryState::Sleep) =>
-                {
-                    format!("{short} 充电中")
-                }
-                (BatteryState::Sleep, _) => format!("{short} 休眠"),
-                (BatteryState::Absent, _) => format!("{short} 未连接"),
-                _ => format!("{short} --"),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ｜ ")
 }
 
 /// 提醒窗强调色（旧 `refresh.rs:502-531`）：设备级 → 全局 `band_colors` → 出厂色。
@@ -401,45 +383,6 @@ mod tests {
         let default = LowNotifyState::default();
         assert!(default.armed);
         assert_eq!(default.last_alert, None);
-    }
-
-    #[test]
-    fn tip_text_table() {
-        assert_eq!(tip_text(&[]), "VXE");
-
-        let ok = status("VX01 Mouse", BatteryState::Ok, Some(85), None, false);
-        assert_eq!(tip_text(&[ok]), "VX01 85%");
-
-        let charging = status("VX01 Mouse", BatteryState::Ok, Some(42), None, true);
-        assert_eq!(tip_text(&[charging]), "VX01 42% 充电中");
-
-        // 没有实时读数但充电中（Ok/Sleep）→ 只显示充电
-        let charging_no_level = status("VX01", BatteryState::Sleep, None, None, true);
-        assert_eq!(tip_text(&[charging_no_level]), "VX01 充电中");
-
-        let sleeping = status("VX01", BatteryState::Sleep, None, Some(40), false);
-        assert_eq!(tip_text(&[sleeping]), "VX01 休眠");
-
-        let absent = status("VX01", BatteryState::Absent, None, None, false);
-        assert_eq!(tip_text(&[absent]), "VX01 未连接");
-
-        let error = status("VX01", BatteryState::Error, Some(70), None, false);
-        assert_eq!(tip_text(&[error]), "VX01 --");
-
-        // Error + charging 不算充电中（旧逻辑只看 Ok/Sleep）
-        let error_charging = status("VX01", BatteryState::Error, None, None, true);
-        assert_eq!(tip_text(&[error_charging]), "VX01 --");
-
-        // Ok 但没有读数且不充电 → --
-        let ok_no_level = status("VX01", BatteryState::Ok, None, None, false);
-        assert_eq!(tip_text(&[ok_no_level]), "VX01 --");
-
-        // 多台用全角竖线连接，名字只取首个空格前
-        let two = [
-            status("Ctrl 40 Pro", BatteryState::Ok, Some(90), None, false),
-            status("VX01", BatteryState::Absent, None, None, false),
-        ];
-        assert_eq!(tip_text(&two), "Ctrl 90% ｜ VX01 未连接");
     }
 
     #[test]

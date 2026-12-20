@@ -55,6 +55,14 @@ impl Theme {
         }
     }
 
+    /// Minimal-style theme: same id, flat solid token table.
+    pub fn minimal(id: ThemeId) -> Self {
+        Self {
+            id,
+            tokens: Tokens::minimal(id),
+        }
+    }
+
     pub fn is_dark(&self) -> bool {
         self.id == ThemeId::Dark
     }

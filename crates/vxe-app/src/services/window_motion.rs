@@ -136,13 +136,77 @@ pub fn start_ticker(cx: &mut App, state: &Entity<AppState>) {
                         {
                             continue;
                         }
-                        let _ = handle.update(cx, |_, window, cx| {
-                            let surface = vxe_win::hwnd::Surface::from_raw(flight.hwnd);
-                            surface.thumbnail_clip(flight.panel_clip());
-                            if !surface.clip_to_panel(flight.panel_clip()) {
-                                state.update(cx, |app, _| app.clear_window_motion(id));
-                                flight.set_bounds(flight.panel.map(|v| v as i32), window, cx);
-                            }
+                        let state_for_frame = state.clone();
+                        let _ = handle.update(cx, |_, window, _cx| {
+                            // Collapse inside the frame callback so the resized
+                            // swapchain is redrawn and presented in the same
+                            // frame request (no blank frame at settle).
+                            window.on_next_frame(move |window, cx| {
+                                let settled = state_for_frame
+                                    .read(cx)
+                                    .window_motion
+                                    .get(&id)
+                                    .is_some_and(|m| {
+                                        m.kind == crate::state::WindowMotionKind::Settled
+                                            && m.generation == motion.generation
+                                            && m.flight.is_some()
+                                    });
+                                if !settled {
+                                    return;
+                                }
+                                let surface = vxe_win::hwnd::Surface::from_raw(flight.hwnd);
+                                let panel = flight.panel.map(|v| v as i32);
+                                let inset = surface.frame_inset().unwrap_or((0, 0));
+                                let target = [
+                                    panel[0],
+                                    panel[1],
+                                    panel[2] + inset.0,
+                                    panel[3] + inset.1,
+                                ];
+                                // When the panel sits away from the canvas origin
+                                // (side panels), cover the move/resize with a frozen
+                                // snapshot so the cleared swapchain never shows.
+                                let cover = surface.outer_rect().and_then(|rect| {
+                                    (rect.left != target[0] || rect.top != target[1])
+                                        .then(|| {
+                                            vxe_win::hwnd::SnapshotCover::capture_and_show(
+                                                target,
+                                            )
+                                        })
+                                        .flatten()
+                                });
+                                // Enter settled: collapse the HWND from the union
+                                // canvas onto the final panel so client size, native
+                                // border hit-testing and resize saving all match the
+                                // visible panel from here on. When the panel is away
+                                // from the canvas origin (side panels), hide the
+                                // window region across the move/resize and cover it
+                                // with a frozen screen snapshot; the next frame
+                                // restores the region once the new frame is presented.
+                                if cover.is_some() {
+                                    surface.hide_shape();
+                                }
+                                flight.set_bounds(panel, window, cx);
+                                if cover.is_none() {
+                                    surface.clear_shape();
+                                }
+                                surface.thumbnail_clip([0, 0, panel[2], panel[3]]);
+                                state_for_frame.update(cx, |app, _| {
+                                    if let Some(entry) = app.window_motion.get_mut(&id)
+                                        && entry.generation == motion.generation
+                                    {
+                                        entry.flight = None;
+                                    }
+                                });
+                                if let Some(cover) = cover {
+                                    let hwnd = flight.hwnd;
+                                    window.on_next_frame(move |_, _| {
+                                        drop(cover);
+                                        vxe_win::hwnd::Surface::from_raw(hwnd).clear_shape();
+                                    });
+                                }
+                                window.refresh();
+                            });
                             window.refresh();
                         });
                     } else {
