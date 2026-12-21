@@ -413,15 +413,19 @@ fn open_path_with(path: &str, access: Access, overlapped: bool) -> Option<Handle
 }
 
 /// `open_handle`: read/write first, read-only fallback when allowed.
+///
+/// 系统独占的键盘/鼠标集合会拒绝 GENERIC_READ/WRITE；零权限仍能读取
+/// preparsed data / caps，扫描与 `access=zero` 的协议才能发现并打开它。
 fn open_interface(path: &str, read_only: bool) -> Option<Handle> {
     if let Some(handle) = open_path(path, true, false) {
         return Some(handle);
     }
     if read_only {
-        open_path(path, false, false)
-    } else {
-        None
+        if let Some(handle) = open_path(path, false, false) {
+            return Some(handle);
+        }
     }
+    open_path_with(path, Access::Zero, false)
 }
 
 /// `HidD_GetPreparsedData` → `HidP_GetCaps` → `HidD_FreePreparsedData`.
@@ -754,17 +758,31 @@ fn read_feature(path: &str, report_id: u8, length: usize, access: Access) -> Opt
 }
 
 /// `feature_write_read` 的写半程：`HidD_SetFeature` 把查询帧写进 feature 报告。
-fn set_feature(path: &str, payload: &[u8], length: usize) -> bool {
-    let Some(handle) = open_path(path, true, false) else {
-        return false;
-    };
+///
+/// 默认协议沿旧路径先读写打开；读到显式 `access`（零/只读）且读写失败时，
+/// 再退回零权限句柄——系统独占键盘集合仍可经 `HidD_SetFeature` 发查询。
+fn set_feature(path: &str, payload: &[u8], length: usize, access: Access) -> bool {
     let size = length.clamp(1, 1024);
     let mut buffer = vec![0u8; size];
     let n = payload.len().min(size);
     buffer[..n].copy_from_slice(&payload[..n]);
-    // SAFETY: `buffer` is `size` bytes and matches the length passed; the handle
-    // comes from a successful read-write open.
-    unsafe { HidD_SetFeature(handle.raw(), buffer.as_ptr().cast(), size as u32) }
+    let try_set = |handle: &Handle| {
+        // SAFETY: `buffer` is `size` bytes and matches the length passed; `handle`
+        // comes from a successful open.
+        unsafe { HidD_SetFeature(handle.raw(), buffer.as_ptr().cast(), size as u32) }
+    };
+    if let Some(handle) = open_path(path, true, false)
+        && try_set(&handle)
+    {
+        return true;
+    }
+    if access != Access::Write
+        && let Some(handle) = open_path_with(path, Access::Zero, false)
+        && try_set(&handle)
+    {
+        return true;
+    }
+    false
 }
 
 /// 只监听 Input Report，不向设备写任何请求（被动 profile 的单次探测）。
@@ -833,6 +851,12 @@ pub(crate) fn device_matches_rule(device: &HidDevice, rule: &MatchRule) -> bool 
         return false;
     }
     if rule.usage.is_some_and(|usage| device.usage != usage) {
+        return false;
+    }
+    if rule
+        .bluetooth
+        .is_some_and(|want| device.is_bluetooth != want)
+    {
         return false;
     }
     if let Some(want) = rule.interface {
@@ -1139,7 +1163,9 @@ fn run_steps(interface: &Interface, profile: &Profile, steps: &[Step]) -> Option
                 );
                 read_bounded(path, in_len, access, timeout_ms)
             }
-            StepAction::SetFeature => set_feature(path, &frame, frame.len().max(1)).then(Vec::new),
+            StepAction::SetFeature => {
+                set_feature(path, &frame, frame.len().max(1), access).then(Vec::new)
+            }
             StepAction::GetFeature => {
                 let report_id = frame.first().copied().unwrap_or(0);
                 let in_len = or_len(
@@ -1225,7 +1251,7 @@ fn sample(
                 Ok(frame) => frame,
                 Err(_) => return (None, wired),
             };
-            if !set_feature(&interface.dev.path, &frame, out_len) {
+            if !set_feature(&interface.dev.path, &frame, out_len, request.access) {
                 return (None, wired);
             }
             std::thread::sleep(std::time::Duration::from_millis(80));

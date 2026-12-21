@@ -1429,7 +1429,7 @@ const COMMUNITY_MODELS_JSON: &str = r#"{
     "vendor": "迈从 MCHOSE",
     "icon": "mouse",
     "link": "2.4G",
-    "profile": "mchose-a7-v3",
+    "profile": "mchose-a5-ultra",
     "known_ids": [
       {
         "vid": "0BDA",
@@ -1438,6 +1438,24 @@ const COMMUNITY_MODELS_JSON: &str = r#"{
       }
     ],
     "keywords": "MCHOSE A5 Ultra 迈从 鼠标"
+  },
+  "royalaxe-r108-24g": {
+    "label": "御斧 ROYALAXE R108 2.4G 键盘",
+    "vendor": "御斧 ROYALAXE",
+    "icon": "keyboard",
+    "link": "2.4G",
+    "profile": "royalaxe-r108-24g",
+    "known_ids": [
+      {
+        "vid": "25A7",
+        "pid": "2420",
+        "wired_pid": ""
+      }
+    ],
+    "products": [
+      "2.4G Wireless Device"
+    ],
+    "keywords": "御斧 御府 ROYALAXE R108 2.4G 键盘 Akko"
   },
   "pulsar-xlite-v3": {
     "label": "派世 Pulsar Xlite V3 鼠标",
@@ -2380,7 +2398,8 @@ mod tests {
             ("mchose-k7-ultra", "mchose-a7-v3", "3837", "1001"),
             ("mchose-v7-pro", "mchose-a7-v3", "3837", "101D"),
             ("mchose-g98-v3", "mchose-a7-v3", "3837", "1015"),
-            ("mchose-a5-ultra", "mchose-a7-v3", "0BDA", "4762"),
+            ("mchose-a5-ultra", "mchose-a5-ultra", "0BDA", "4762"),
+            ("royalaxe-r108-24g", "royalaxe-r108-24g", "25A7", "2420"),
         ] {
             let model = models.get(id).unwrap_or_else(|| panic!("缺少型号 {id}"));
             assert_eq!(model.profile, profile, "{id}");

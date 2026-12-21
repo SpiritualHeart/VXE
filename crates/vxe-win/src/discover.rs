@@ -797,6 +797,7 @@ pub fn probe_unknown(dirs: &[PathBuf], unknown: &UnknownHid) -> Result<ProbeResu
             collection: None,
             feature_len: None,
             ignore_usage_page: false,
+            bluetooth: None,
             require_pid_hit: true,
         };
         let first = hid::read_by_profile(&spec, &probe);

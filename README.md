@@ -33,7 +33,7 @@
 | 焦点画廊 | 弧形排布、焦点放大读出；未配图片的卡片显示闪电扩散环；悬停暂停轮播 |
 | 设备管理 | 手动扫描添加、协议与型号选择、接收器实例绑定、试读验证、命名 / 图标 / 竖排文字、拖拽排序、重复添加拦截；支持多台勾选批量添加，每台单独记住所选型号；出厂设备列表为空 |
 | 卡片设置 | 每设备独立：图片大小 / 位置 / 旋转 / 投影 / 光晕、显示字段、竖排文字、三档电量配色（跟随全局或单独覆盖） |
-| 协议库 | 内置 191 条厂商协议、80 个品牌分组、653 个唯一 VID:PID；支持外置 JSON 覆盖与未知 HID 自动探测 |
+| 协议库 | 内置 193 条厂商协议、81 个品牌分组、654 个唯一 VID:PID；支持外置 JSON 覆盖与未知 HID 自动探测 |
 | 低电量提醒 | 约 6 秒成就式弹窗 + 提示音，或托盘图标红色闪烁，或两者同时；可设重复提醒间隔 |
 | 界面与主题 | 实物照片卡片 / 焦点画廊两种总览；浅色 / 深色、跟随系统或定时切换 |
 | 便携与隐私 | 单文件便携 exe，首次运行在 exe 同级生成空设备配置；配置、图片均跟随 exe，数据不出本机 |
@@ -54,7 +54,7 @@
 
 电量来源分三类：
 
-1. **HID 2.4G 厂商协议**：内置 191 条协议，覆盖鼠标、键盘、耳机与手柄接收器。
+1. **HID 2.4G 厂商协议**：内置 193 条协议，覆盖鼠标、键盘、耳机与手柄接收器。
 2. **蓝牙系统电量**：Windows 能为已配对蓝牙设备提供电量属性时直接读取，无需厂商协议；另含 GATT 电池服务、BLE 广播与蓝牙 RFCOMM 分路电量。
 3. **XInput 手柄**：最多 4 个槽位，原生四档电量映射为 5 / 20 / 50 / 100%。
 
@@ -92,7 +92,7 @@
 | 雷神 THUNDEROBOT | ML903 NearLink Se 鼠标 | HID 写读 |
 | 凌豹 Lingbao | K98 键盘<br>M1 Pro 鼠标<br>M5PRO Max 鼠标 | HID 写读；HID Feature 写读；HID Feature（只读） |
 | 罗技 Logitech | G325 耳机<br>G533 / G535 / G633 / G933 / G733 / G PRO 系列耳机（电压曲线） | HID 写读；HID++ |
-| 迈从 MCHOSE | 41E4 键盘接收器<br>G75 键盘<br>G75 Pro 键盘<br>G87 V2 键盘<br>GX87 键盘<br>K99 键盘<br>Z75S 键盘<br>A5 Pro / AX5 Pro 鼠标（旧驱动）<br>A5 Ultra 鼠标<br>A5 V2 Ultra 鼠标<br>A5 V3 / K7 V2 鼠标（V2 协议 Report 0x4D）<br>A7 V2 Ultra / Pro / AX5 / L7 / M7 鼠标（Feature 0x11）<br>A7 V2 Ultra+ 鼠标（输入报告变体）<br>A7 V3 Pro 鼠标<br>A7 V3 Ultra+ 鼠标<br>Feature 反码通用变体<br>G3 A / G3 V2 / A7e / G7 鼠标（Gmouse 族）<br>G7 鼠标<br>G98 V3 鼠标<br>HUB native 无线（13 4A 帧）<br>HUB native 有线（Feature 06 87）<br>K7 Ultra 鼠标<br>L7 Pro 鼠标<br>V7 Pro 鼠标<br>旧 A7 鼠标<br>R9 耳机<br>V9 Pro 2 耳机<br>V9 Turbo 耳机<br>V9 Turbo+ 耳机<br>X9 耳机 | HID 写读；HID Feature 写读；被动监听 |
+| 迈从 MCHOSE | 41E4 键盘接收器<br>G75 键盘<br>G75 Pro 键盘<br>G87 V2 键盘<br>GX87 键盘<br>K99 键盘<br>Z75S 键盘<br>A5 Pro / AX5 Pro 鼠标（旧驱动）<br>A5 Ultra 鼠标（Feature 0x11）<br>A5 V2 Ultra 鼠标<br>A5 V3 / K7 V2 鼠标（V2 协议 Report 0x4D）<br>A7 V2 Ultra / Pro / AX5 / L7 / M7 鼠标（Feature 0x11）<br>A7 V2 Ultra+ 鼠标（输入报告变体）<br>A7 V3 Pro 鼠标<br>A7 V3 Ultra+ 鼠标<br>Feature 反码通用变体<br>G3 A / G3 V2 / A7e / G7 鼠标（Gmouse 族）<br>G7 鼠标<br>G98 V3 鼠标<br>HUB native 无线（13 4A 帧）<br>HUB native 有线（Feature 06 87）<br>K7 Ultra 鼠标<br>L7 Pro 鼠标<br>V7 Pro 鼠标<br>旧 A7 鼠标<br>R9 耳机<br>V9 Pro 2 耳机<br>V9 Turbo 耳机<br>V9 Turbo+ 耳机<br>X9 耳机 | HID 写读；HID Feature 写读；被动监听 |
 | 漫步者 HECATE | G3M Pro 鼠标<br>G4 MAX / G5 Max 鼠标<br>G5M Pro 鼠标 | HID 写读 |
 | 魅谷 IMECOO | P1 鼠标 | HID 写读 |
 | 墨将 MOJHON | 烈风2 GALE2 手柄 | HID 写读 |
@@ -113,6 +113,7 @@
 | 微星 MSI | VERSA 300 Elite 无线鼠标<br>Clutch GM31 轻量无线鼠标 | HID 写读 |
 | 西伯利亚 XIBERIA | T7 / T7 GT 耳机 | HID 写读 |
 | 因科特 Incott | G23 / G24 / Zero 鼠标 | HID Feature 写读 |
+| 御斧 ROYALAXE | R108 2.4G 键盘 | HID Feature 写读 |
 | 樱桃 CHERRY | MX 2.0S WL Pro 键盘<br>PIXIU75 键盘<br>MX 3.0S / MX 8.3 / MX-LP 2.1 无线键盘 | HID 写读；HID Feature 写读 |
 | 游狼 G-Wolves | 旧协议无线鼠标<br>新协议无线鼠标 | HID Feature 写读 |
 | 卓威 ZOWIE | DW 无线鼠标<br>EC-CW 鼠标 | HID 写读 |
