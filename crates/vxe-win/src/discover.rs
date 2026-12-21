@@ -1107,6 +1107,7 @@ fn probe_profile_for(
         collection: None,
         feature_len: None,
         ignore_usage_page: false,
+        bluetooth: None,
         require_pid_hit: true,
     };
     if run {

@@ -459,15 +459,19 @@ fn open_path_with(path: &str, access: Access, overlapped: bool) -> Option<Handle
 }
 
 /// `open_handle`: read/write first, read-only fallback when allowed.
+///
+/// 系统独占的键盘/鼠标集合会拒绝 GENERIC_READ/WRITE；零权限仍能读取
+/// preparsed data / caps，扫描与 `access=zero` 的协议才能发现并打开它。
 fn open_interface(path: &str, read_only: bool) -> Option<Handle> {
     if let Some(handle) = open_path(path, true, false) {
         return Some(handle);
     }
     if read_only {
-        open_path(path, false, false)
-    } else {
-        None
+        if let Some(handle) = open_path(path, false, false) {
+            return Some(handle);
+        }
     }
+    open_path_with(path, Access::Zero, false)
 }
 
 /// `HidD_GetPreparsedData` → `HidP_GetCaps` → `HidD_FreePreparsedData`.
@@ -1044,6 +1048,12 @@ pub(crate) fn device_matches_rule(device: &HidDevice, rule: &MatchRule) -> bool 
         return false;
     }
     if rule.usage.is_some_and(|usage| device.usage != usage) {
+        return false;
+    }
+    if rule
+        .bluetooth
+        .is_some_and(|want| device.is_bluetooth != want)
+    {
         return false;
     }
     if let Some(want) = rule.interface {

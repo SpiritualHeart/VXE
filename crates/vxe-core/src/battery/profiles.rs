@@ -2752,11 +2752,6 @@ const BUILTIN_JSON: &str = r#"{
         "vid": "3837",
         "pid": "1015",
         "wired_pid": ""
-      },
-      {
-        "vid": "0BDA",
-        "pid": "4762",
-        "wired_pid": ""
       }
     ],
     "match": {
@@ -9062,6 +9057,124 @@ const COMMUNITY5_JSON: &str = r#"{
         "offset": 7,
         "nonzero": true
       }
+    }
+  },
+  "mchose-a5-ultra": {
+    "schema_version": 1,
+    "label": "迈从 MCHOSE A5 Ultra 鼠标（V2 Feature 0x11）",
+    "vendor": "迈从 MCHOSE",
+    "keywords": "MCHOSE 迈从 A5 Ultra 鼠标",
+    "notes": "来源：官方 M HUB Web 包与 wushuai0802/myfinder-device-battery #1186 实机抓包。0BDA:4762 / 产品名 A5 ultra 的唯一 FF01:0001 集合走 Feature Report 0x11（先 SET_FEATURE 11 F9 + 19xFF，再 GET_FEATURE 0x11）；回包 11 F9 后按位取反：VID 0x0001（也允许 0x0BDA）、PID 0x4762、flags、电量 [9]、充电 [10]。不是 A7 V3 的 0x4D 输出报告；应答约隔次成功，因此保留 8 次重试。VXE 侧本机实测读到 73%，未充电。",
+    "known_ids": [
+      {
+        "vid": "0BDA",
+        "pid": "4762",
+        "wired_pid": ""
+      }
+    ],
+    "match": {
+      "usage_page": "0xFF01",
+      "usage": "0x0001",
+      "require_pid_hit": false
+    },
+    "request": {
+      "transport": "feature_write_read",
+      "payload_hex": "11 F9 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF",
+      "out_len": 21,
+      "in_len": 21
+    },
+    "response": {
+      "min_length": 21,
+      "transform": "invert",
+      "markers": [
+        [0, 238],
+        [1, 6],
+        [4, 98],
+        [5, 71]
+      ],
+      "any_markers": [
+        [[2, 1], [3, 0]],
+        [[2, 37], [3, 244]]
+      ],
+      "level": {
+        "offset": 11,
+        "encoding": "u8",
+        "min": 0,
+        "max": 100,
+        "scale": 1,
+        "add": 0
+      },
+      "charging": {
+        "offset": 12,
+        "nonzero": true
+      }
+    },
+    "sampling": {
+      "attempts": 8,
+      "stable_count": 2,
+      "request_timeout_ms": 1200,
+      "total_timeout_s": 4.5,
+      "pick": "mode_nonzero"
+    }
+  },
+  "royalaxe-r108-24g": {
+    "schema_version": 1,
+    "label": "御斧 ROYALAXE R108 2.4G 键盘（Feature 0x00 FD/FB）",
+    "vendor": "御斧 ROYALAXE",
+    "keywords": "御斧 御府 ROYALAXE R108 R87 R100 Y98 Akko 2.4G 键盘 25A7 2420",
+    "notes": "来源：battery-hub（MIT，#456 Akko 2.4G receiver）、s0ng1v/Octans（GPL-3.0，御斧 R87 legacy FD/FB）与 wushuai0802/myfinder-device-battery #3414。25A7:2420 / 产品名 2.4G Wireless Device 的 MI_00 0001:0006 集合走 Feature 0x00 65B：先 SET_FEATURE 00 FD，GET 需回 00 AA 55；再 SET_FEATURE 00 FB，GET 回 00 <flag> <level> <link-inactive> <write-finished>。只在 link-inactive=0 且 flag/write-finished 至少一个为 1 时接受 1..100% 电量；无充电位。R108 不响应 0x83，只走 legacy FD/FB。VXE 侧本机实测 100% 在线。",
+    "known_ids": [
+      {
+        "vid": "25A7",
+        "pid": "2420",
+        "wired_pid": ""
+      }
+    ],
+    "match": {
+      "usage_page": "0x0001",
+      "usage": "0x0006",
+      "interface": 0,
+      "feature_len": 65,
+      "bluetooth": false,
+      "require_pid_hit": false
+    },
+    "request": {
+      "transport": "feature_write_read",
+      "out_len": 65,
+      "in_len": 65,
+      "access": "zero",
+      "steps": [
+        { "action": "set_feature", "payload_hex": "00 FD 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "wait_ms": 20 },
+        { "action": "get_feature", "in_len": 65, "wait_ms": 0, "expect": [[1, 170], [2, 85]] },
+        { "action": "set_feature", "payload_hex": "00 FB 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00", "wait_ms": 20 },
+        { "action": "get_feature", "in_len": 65, "wait_ms": 0, "expect": [] }
+      ]
+    },
+    "response": {
+      "min_length": 65,
+      "markers": [
+        [0, 0],
+        [3, 0]
+      ],
+      "any_markers": [
+        [[1, 1]],
+        [[4, 1]]
+      ],
+      "level": {
+        "offset": 2,
+        "encoding": "u8",
+        "min": 1,
+        "max": 100,
+        "scale": 1,
+        "add": 0
+      }
+    },
+    "sampling": {
+      "attempts": 3,
+      "stable_count": 2,
+      "request_timeout_ms": 1200,
+      "total_timeout_s": 4.5,
+      "pick": "mode_nonzero"
     }
   },
   "mchose-a7-compatible": {
@@ -17372,6 +17485,10 @@ pub struct MatchRule {
     pub feature_len: Option<u16>,
     /// G-Wolves 这类不按 usage page 匹配的族设为 true。
     pub ignore_usage_page: bool,
+    /// 可选连接方式门禁：false 只匹配 USB/2.4G 接口，true 只匹配蓝牙接口。
+    /// 用于共用 VID:PID 的蓝牙/2.4G 双模键盘，避免 2.4G 协议认领蓝牙 HID。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bluetooth: Option<bool>,
     /// 命名遗留：true 时跳过「精确 PID 优先」，直接用同 VID 的所有接口（见 hid 模块）。
     pub require_pid_hit: bool,
 }
@@ -18192,6 +18309,11 @@ pub fn normalize(raw: &Value, source: &str, fallback_id: &str) -> Result<Profile
     let ignore_usage_page = sub(match_raw, "ignore_usage_page")
         .map(truthy)
         .unwrap_or(false);
+    let bluetooth = match sub(match_raw, "bluetooth") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return Err("match.bluetooth 只能是 true / false".to_string()),
+    };
 
     let request_raw = raw.get("request").filter(|value| value.is_object());
     let transport_text = match sub(request_raw, "transport") {
@@ -18480,6 +18602,7 @@ pub fn normalize(raw: &Value, source: &str, fallback_id: &str) -> Result<Profile
             collection,
             feature_len,
             ignore_usage_page,
+            bluetooth,
             require_pid_hit,
         },
         request: Request {
@@ -19087,7 +19210,7 @@ mod tests {
     fn community12_all_known_ids_resolve() {
         let (table, errors) = load(&[]);
         assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(table.len(), 261, "内置协议总数应为 261");
+        assert_eq!(table.len(), 263, "内置协议总数应为 263");
         // 虚拟设备全量清点：43 条新协议的每个 known_id 都必须被精确认领，不做抽样。
         let ids = [
             "fractal-scape",
@@ -19251,8 +19374,8 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(
             table.len(),
-            261,
-            "57 builtin + 17 community + 24 community2 + 7 community3 + 21 community4 + 14 community5 + 10 community6 + 14 community7 + 13 community8 + 12 community9 + 4 community10 + 25 community11 + 43 community12"
+            263,
+            "57 builtin + 17 community + 24 community2 + 7 community3 + 21 community4 + 16 community5 + 10 community6 + 14 community7 + 13 community8 + 12 community9 + 4 community10 + 25 community11 + 43 community12"
         );
         assert!(table.contains_key("mchose-kb-ff04"));
         assert!(table.contains_key("nzxt-lift-elite"));
@@ -19268,6 +19391,25 @@ mod tests {
         assert_eq!(
             for_ids("1E71", "2101", "", &table).map(|profile| profile.id.as_str()),
             Some("nzxt-lift-elite")
+        );
+        // RealTek 0BDA:4762 的 A5 Ultra 必须只归 V2 Feature 0x11，不能落回 A7 V3。
+        assert_eq!(
+            exact_matches("0BDA", "4762", "", &table)
+                .iter()
+                .map(|profile| profile.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mchose-a5-ultra"]
+        );
+        assert_eq!(
+            for_ids("0BDA", "4762", "", &table).map(|profile| profile.id.as_str()),
+            Some("mchose-a5-ultra")
+        );
+        assert_eq!(
+            exact_matches("25A7", "2420", "", &table)
+                .iter()
+                .map(|profile| profile.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["royalaxe-r108-24g"]
         );
     }
 
@@ -19639,6 +19781,30 @@ mod tests {
                 "{id} 缺未实机验证标注"
             );
         }
+        // A5 Ultra 是 RealTek 的 V2 Feature 0x11 协议，不是 A7 V3 的 0x4D 输出报告。
+        let a5 = &table["mchose-a5-ultra"];
+        assert_eq!(a5.request.transport, Transport::FeatureWriteRead);
+        assert_eq!(a5.request.payload.len(), 21);
+        assert_eq!(a5.request.out_len, Some(21));
+        assert_eq!(a5.request.in_len, Some(21));
+        assert_eq!(a5.response.transform, ByteTransform::Invert);
+        assert_eq!(a5.response.level.offset, 11);
+        assert_eq!(a5.response.charging.offset, Some(12));
+        assert_eq!(a5.response.any_markers.len(), 2);
+        assert_eq!(a5.sampling.attempts, 8);
+        // 御斧 R108 2.4G 的电池接口是系统独占键盘集合，必须零权限 + 两步 FD/FB。
+        let r108 = &table["royalaxe-r108-24g"];
+        assert_eq!(r108.request.transport, Transport::FeatureWriteRead);
+        assert_eq!(r108.request.access, Access::Zero);
+        assert_eq!(r108.match_rule.interface, Some(0));
+        assert_eq!(r108.match_rule.feature_len, Some(65));
+        assert_eq!(r108.match_rule.bluetooth, Some(false));
+        assert_eq!(r108.request.steps.as_ref().unwrap().len(), 4);
+        assert_eq!(r108.response.min_length, 65);
+        assert_eq!(r108.response.level.offset, 2);
+        assert_eq!(r108.response.markers, vec![(0, 0), (3, 0)]);
+        assert_eq!(r108.response.any_markers.len(), 2);
+        assert_eq!(r108.sampling.attempts, 3);
         // 雷蛇 90B 必须零权限 + 5 分钟最小间隔，否则会反复唤醒鼠标。
         let razer = &table["razer-90b-feature"];
         assert_eq!(razer.request.access, Access::Zero);
@@ -19882,8 +20048,8 @@ mod tests {
         );
         assert_eq!(
             builtin_profiles().0.len(),
-            261,
-            "外置协议不影响内置协议（261 = 98 原始 + 163 新增）"
+            263,
+            "外置协议不影响内置协议（263 = 98 原始 + 165 新增）"
         );
     }
 

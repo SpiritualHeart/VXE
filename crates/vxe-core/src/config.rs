@@ -34,7 +34,7 @@ pub static DEFAULTS: LazyLock<Map<String, Value>> = LazyLock::new(|| {
     let defaults = json!({
         "autostart": false,
         "refresh_seconds": 120,
-        "config_rev": 3,
+        "config_rev": 4,
         "hover_delay": 0.3,
         "good_level": 80,
         "warn_level": 20,
@@ -854,6 +854,15 @@ impl Store {
             self.data.insert("config_rev".to_owned(), Value::from(3));
             changed = true;
         }
+        // v4: A5 Ultra（0BDA:4762）曾错配到 A7 V3 的 0x4D 输出报告协议；
+        // 已有设备配置的显式 profile 也一并迁到 V2 Feature 0x11 协议。
+        if rev < 4 {
+            if let Some(devices) = self.data.get_mut("devices") {
+                migrate_a5_ultra_profile(devices);
+            }
+            self.data.insert("config_rev".to_owned(), Value::from(4));
+            changed = true;
+        }
 
         let mut used = HashSet::new();
         let mut devices = Vec::new();
@@ -870,6 +879,36 @@ impl Store {
             changed = true;
         }
         changed
+    }
+}
+
+/// 只迁移 A5 Ultra 的旧错误配对；真正的 A7 V3（3837:*）不动。
+fn migrate_a5_ultra_profile(devices: &mut Value) {
+    let Some(items) = devices.as_array_mut() else {
+        return;
+    };
+    for device in items {
+        let Some(object) = device.as_object_mut() else {
+            continue;
+        };
+        let mut matches = true;
+        for (key, expected) in [
+            ("model", "mchose-a5-ultra"),
+            ("profile", "mchose-a7-v3"),
+            ("vid", "0BDA"),
+            ("pid", "4762"),
+        ] {
+            matches &= object
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|value| value.eq_ignore_ascii_case(expected));
+        }
+        if matches {
+            object.insert(
+                "profile".to_owned(),
+                Value::String("mchose-a5-ultra".to_owned()),
+            );
+        }
     }
 }
 
@@ -1304,7 +1343,7 @@ mod tests {
         assert_eq!(store.window_size("inspector"), None);
         assert_eq!(store.window_size("bg"), None);
         let persisted: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(persisted["config_rev"], json!(3));
+        assert_eq!(persisted["config_rev"], json!(4));
         assert_eq!(persisted["window_sizes"], json!({"main": [900, 620]}));
         // Sizes dragged after the migration survive reloads (migration runs once).
         store.set_window_size("bg", Some((420.0, 680.0))).unwrap();
@@ -1438,6 +1477,44 @@ mod tests {
 
         store.reset_keep_devices().unwrap();
         assert!(store.removed_devices().is_empty());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn v4_only_migrates_a5_ultra_off_the_a7_v3_profile() {
+        let path = temp_config("a5-profile-migration");
+        fs::write(
+            &path,
+            json!({
+                "config_rev": 3,
+                "devices": [
+                    {
+                        "id": "a5",
+                        "model": "mchose-a5-ultra",
+                        "vid": "0BDA",
+                        "pid": "4762",
+                        "profile": "mchose-a7-v3"
+                    },
+                    {
+                        "id": "a7",
+                        "model": "mchose-a7-v3-pro",
+                        "vid": "3837",
+                        "pid": "1018",
+                        "profile": "mchose-a7-v3"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let store = Store::load_at(&path);
+
+        assert_eq!(store.devices()[0]["profile"], json!("mchose-a5-ultra"));
+        assert_eq!(store.devices()[1]["profile"], json!("mchose-a7-v3"));
+        assert_eq!(store.get("config_rev"), Some(&json!(4)));
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["devices"][0]["profile"], json!("mchose-a5-ultra"));
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

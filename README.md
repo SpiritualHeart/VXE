@@ -36,10 +36,10 @@
 | 极简 | 去掉侧栏与壁纸，单页展示平均电量、在线数量、最低电量与设备卡片；设置页沿用同一套极简分组 |
 | 实物卡片 | 照片卡片网格，四列设备一览；每设备可独立设置图片大小 / 位置 / 旋转 / 投影 / 光晕、显示字段与三档电量配色 |
 | 柔光波纹刷新 | 双环从刷新按钮向外扩散（间隔 140ms），加载期间卡片边缘脉冲，数据到达后数值回弹并收束淡出；主窗三页与预览悬停卡共用 |
-| 设备与设备列表 | 扫描添加、协议与型号选择、试读验证、拖拽排序；设备页「设备列表」可按分类、品牌、型号、VID:PID、关键词或协议搜索 461 项设备 |
+| 设备与设备列表 | 扫描添加、协议与型号选择、试读验证、拖拽排序；设备页「设备列表」可按分类、品牌、型号、VID:PID、关键词或协议搜索 462 项设备 |
 | 设备诊断与反馈 | 卡片右上角进入：普通测试 ≤ 3 秒、全量测试 ≤ 30 秒，只读查询不写配置；本地脱敏日志写入 exe 同目录，可一键打开反馈收集表 |
 | 托盘与低电量提醒 | 闪电 / 圆环 / 电池三种样式，按 5% 填充三档变色；约 6 秒成就式弹窗 + 提示音，或托盘图标红色闪烁 |
-| 便携与隐私 | 内置 261 条厂商协议、119 个品牌分组、1005 个唯一 VID:PID；单文件便携 exe，配置与图片跟随 exe，数据不出本机 |
+| 便携与隐私 | 内置 263 条厂商协议、120 个品牌分组、1006 个唯一 VID:PID；单文件便携 exe，配置与图片跟随 exe，数据不出本机 |
 
 资源占用（Windows 10、4 台含照片设备配置短测；GPUI 原生渲染、无 WebView，VXE 单进程）：主面板打开稳态约 **37–40 MiB**（任务管理器「内存」列，即专用工作集），私有提交约 **106 MiB**；关窗释放显卡并回收后托盘空闲约 **3.3 MiB**（专用工作集）／私有提交约 **18 MiB**。实际占用会随设备数、图片、缩放变化。
 
@@ -82,7 +82,7 @@
 
 电量来源分三类：
 
-1. **HID 2.4G 厂商协议**：内置 261 条协议、119 个品牌分组、1005 个唯一 VID:PID（含有线 PID），覆盖鼠标、键盘、耳机与手柄接收器。
+1. **HID 2.4G 厂商协议**：内置 263 条协议、120 个品牌分组、1006 个唯一 VID:PID（含有线 PID），覆盖鼠标、键盘、耳机与手柄接收器。
 2. **蓝牙系统电量**：Windows 能为已配对蓝牙设备提供电量属性时直接读取，无需厂商协议；另含 GATT 电池服务、BLE 广播与蓝牙 RFCOMM 分路电量。
 3. **XInput 手柄**：最多 4 个槽位，原生四档电量映射为 5 / 20 / 50 / 100%。
 
@@ -130,7 +130,7 @@
 | 联想 拯救者 | 联想拯救者 Legion M6X S / SE / L 鼠标<br>联想拯救者 Legion M6X Pro 鼠标<br>联想拯救者 Legion M6X Pro 8K 鼠标<br>联想 Lenovo 无线 VoIP 耳机 | HID 写读；HID Feature 写读 |
 | 凌豹 LEOBOG | 凌豹 K98 Pro 键盘<br>凌豹 LEOBOG LB-M1Pro 鼠标<br>凌豹 M1 Pro 鼠标<br>凌豹 K98 键盘<br>凌豹 M5PRO Max 鼠标 | HID 写读；HID Feature 读；HID Feature 写读 |
 | 罗技 Logitech | 罗技 Logitech G522 LIGHTSPEED 耳机<br>罗技 Logitech G325 耳机<br>罗技 Logitech G735 耳机<br>罗技 Logitech G435 耳机（046D:0ADF） | HID 写读 |
-| 迈从 MCHOSE | 迈从 G75 Pro 键盘<br>迈从 Z75S 键盘<br>迈从 K99 键盘<br>迈从 GX87 键盘<br>迈从 G75 键盘<br>迈从 A7 V3 Pro 鼠标<br>迈从 A7 V3 Ultra+ 鼠标<br>迈从 G87 V2 键盘<br>迈从 41E4 键盘接收器<br>迈从 V9 Turbo+ 耳机<br>迈从 V9 Turbo 耳机<br>迈从 X9 耳机<br>迈从 V9 Pro 2 耳机<br>迈从 R9 耳机<br>迈从 MCHOSE A5 V2 Ultra 鼠标<br>迈从 MCHOSE K7 Ultra 鼠标<br>迈从 MCHOSE V7 Pro 鼠标<br>迈从 MCHOSE G98 V3 鼠标<br>迈从 MCHOSE A5 Ultra 鼠标<br>迈从 G87 V2 1K 键盘<br>迈从 G98 V2 / G98 Pro 键盘<br>迈从 V9 PRO 耳机<br>迈从 S9 PRO 耳机<br>迈从 G9 耳机<br>迈从 V9 耳机<br>迈从 MCHOSE G3 V2 / G3 V2 Pro 鼠标<br>迈从 MCHOSE G3 A / G3 V2 / A7e / G7 鼠标（Gmouse 族）<br>迈从 MCHOSE V9 Turbo 耳机<br>迈从 G7 鼠标<br>迈从 MCHOSE L7 Pro 鼠标<br>迈从 A7 V2 Ultra+ 鼠标（输入报告变体）<br>迈从 MCHOSE A5 Pro / AX5 Pro 鼠标（旧驱动）<br>迈从 MCHOSE 旧 A7 鼠标<br>迈从 MCHOSE A7 V2 Ultra / Pro / AX5 / L7 / M7 鼠标（Feature 0x11）<br>迈从 MCHOSE A5 V3 / K7 V2 鼠标（V2 协议 Report 0x4D）<br>迈从 MCHOSE HUB native 无线（13 4A 帧）<br>迈从 MCHOSE HUB native 有线（Feature 06 87）<br>迈从 MCHOSE Feature 反码通用变体 | HID 写读；被动监听；HID Feature 写读 |
+| 迈从 MCHOSE | 迈从 G75 Pro 键盘<br>迈从 Z75S 键盘<br>迈从 K99 键盘<br>迈从 GX87 键盘<br>迈从 G75 键盘<br>迈从 A7 V3 Pro 鼠标<br>迈从 A7 V3 Ultra+ 鼠标<br>迈从 G87 V2 键盘<br>迈从 41E4 键盘接收器<br>迈从 V9 Turbo+ 耳机<br>迈从 V9 Turbo 耳机<br>迈从 X9 耳机<br>迈从 V9 Pro 2 耳机<br>迈从 R9 耳机<br>迈从 MCHOSE A5 V2 Ultra 鼠标<br>迈从 MCHOSE K7 Ultra 鼠标<br>迈从 MCHOSE V7 Pro 鼠标<br>迈从 MCHOSE G98 V3 鼠标<br>迈从 MCHOSE A5 Ultra 鼠标（Feature 0x11）<br>迈从 G87 V2 1K 键盘<br>迈从 G98 V2 / G98 Pro 键盘<br>迈从 V9 PRO 耳机<br>迈从 S9 PRO 耳机<br>迈从 G9 耳机<br>迈从 V9 耳机<br>迈从 MCHOSE G3 V2 / G3 V2 Pro 鼠标<br>迈从 MCHOSE G3 A / G3 V2 / A7e / G7 鼠标（Gmouse 族）<br>迈从 MCHOSE V9 Turbo 耳机<br>迈从 G7 鼠标<br>迈从 MCHOSE L7 Pro 鼠标<br>迈从 A7 V2 Ultra+ 鼠标（输入报告变体）<br>迈从 MCHOSE A5 Pro / AX5 Pro 鼠标（旧驱动）<br>迈从 MCHOSE 旧 A7 鼠标<br>迈从 MCHOSE A7 V2 Ultra / Pro / AX5 / L7 / M7 鼠标（Feature 0x11）<br>迈从 MCHOSE A5 V3 / K7 V2 鼠标（V2 协议 Report 0x4D）<br>迈从 MCHOSE HUB native 无线（13 4A 帧）<br>迈从 MCHOSE HUB native 有线（Feature 06 87）<br>迈从 MCHOSE Feature 反码通用变体 | HID 写读；被动监听；HID Feature 写读 |
 | 漫步者 HECATE | 漫步者 HECATE G3 MAX 无线耳机<br>漫步者 HECATE G4 MAX 底座版耳机<br>漫步者 HECATE GX03 ULTRA 真无线耳机<br>漫步者 HECATE G4 MAX / G5 Max 鼠标<br>漫步者 HECATE G3M Pro 鼠标<br>漫步者 HECATE G3M PRO 升级版 / G3M ULTRA 鼠标<br>漫步者 HECATE G5M Pro 鼠标 | HID 写读 |
 | 魅谷 IMECOO | 魅谷 IMECOO P1 鼠标 | HID 写读 |
 | 墨将 MOJHON | 墨将 MOJHON 烈风2 GALE2 手柄 | HID 写读 |
@@ -157,6 +157,7 @@
 | 因科特 Incott | 因科特 Incott G23 Pro / G24 / Ghero / Zero 有线鼠标<br>因科特 Incott G23 / G24 / Zero 鼠标 | HID Feature 写读 |
 | 樱桃 CHERRY | 樱桃 CHERRY MX 2.0S WL Pro 键盘<br>樱桃 CHERRY PIXIU75 键盘<br>樱桃 CHERRY MX 3.0S / MX 8.3 / MX-LP 2.1 无线键盘 | HID 写读；HID Feature 写读 |
 | 游狼 G-Wolves | 游狼 G-Wolves WARG 8K 鼠标<br>游狼 G-Wolves 新协议无线鼠标<br>游狼 G-Wolves 旧协议无线鼠标 | HID 写读；HID Feature 写读 |
+| 御斧 ROYALAXE | 御斧 ROYALAXE R108 2.4G 键盘 | HID Feature 写读 |
 | 卓威 ZOWIE | 卓威 ZOWIE EC2-DW 鼠标<br>卓威 ZOWIE DW 无线鼠标<br>卓威 ZOWIE EC-CW 鼠标 | HID 写读 |
 | AJAZZ | AJAZZ AJ159P 鼠标 | HID 写读 |
 | AKG | AKG N9 Hybrid 耳机 | HID 写读 |
@@ -210,7 +211,7 @@
 | WOB / PMO | WOB Rainy 75 键盘<br>WOB Wave75 键盘<br>WOB Zen65 RGB 键盘<br>WOB WOBKEY Rainy S1 无线鼠标<br>PMO / WOB RDR 2.4G 键盘（Aurora 80 / P75 / Wave75 / PMO 80）<br>WOB Rainy75 V2 键盘 | HID 写读；HID Feature 写读；被动监听 |
 | Zaopin | Zaopin ZPW MAX 8K 鼠标<br>Zaopin Z2 Mini 鼠标 | HID 写读 |
 
-表中 119 个品牌行、435 个型号条目；设备页「设备列表」的设备库共 461 项（435 款型号 + 26 项通用通道）。完整电量来源、未纳入范围与统计见 `全部支持设备.md`。
+表中 120 个品牌行、436 个型号条目；设备页「设备列表」的设备库共 462 项（436 款型号 + 26 项通用通道）。完整电量来源、未纳入范围与统计见 `全部支持设备.md`。
 
 部分键盘与鼠标共用公版接收器 VID/PID，软件会先读取会话 ACK 型号码，再选择对应协议。扫描不到时可使用「自动探测」逐个尝试协议模板，命中后生成外置协议 JSON。
 
